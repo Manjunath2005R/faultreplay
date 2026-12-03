@@ -8,8 +8,8 @@ becomes available. Use repository-relative artifact links or PR URLs and redact 
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
-| 1. Understand | In progress | [Stage 1 spec](../docs/01-understand.md), [Day 1 characterization](../tests/duplicate-burst.test.ts) |
-| 2. Plan | Pending | — |
+| 1. Understand | Done | [Stage 1 spec](../docs/01-understand.md), [Day 1 characterization](../tests/duplicate-burst.test.ts) |
+| 2. Plan | In Progress | [Blueprint](../docs/02-plan.md), [ADRs](../docs/adr/), [Boundary linter](../scripts/lint-boundaries.ts) |
 | 3. Build | Pending | — |
 | 4. Test | Pending | — |
 | 5. Review | Pending | — |
@@ -35,3 +35,4 @@ the task and log any escalation and its reason.
 | # | Date | Stage | Model | Effort | Surface | Work and evidence | Verification |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 2026-12-03 | 1. Understand | GPT-6.2 Sol | Unrecorded | ChatGPT Work Desktop | Stage 1 specification, repository rules, and Day 1 duplicate-burst characterization. | `npm test` exited 1 on Node v24.15.0 with `ERR_MODULE_NOT_FOUND` for `src/core/chaos/replay.ts`. 0 passed, 1 failed. |
+| 2 | 2026-12-03 | 2. Plan | GPT-6.2 Astra | High | ChatGPT Work Desktop | Escalated from Sol to Astra for core contracts, security boundaries, three ADRs and the AST linter. Enabled Node types. TypeScript 7 parses via Program and exposes `createSourceFile` via its AST factory. | `npm run lint:boundaries` exited 0 (no `src/`). In-memory checks passed for empty and allowed inputs and flagged all nine violations. `npm run typecheck` exited 1 only in `tests/duplicate-burst.test.ts` (TS2307 at line 5 for Stage 3 replay, TS7006 at lines 75 and 76). No Node type or linter errors. |
