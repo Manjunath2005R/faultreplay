@@ -9,9 +9,9 @@ becomes available. Use repository-relative artifact links or PR URLs and redact 
 | Stage | Status | Evidence |
 | --- | --- | --- |
 | 1. Understand | Done | [Stage 1 spec](../docs/01-understand.md), [Day 1 characterization](../tests/duplicate-burst.test.ts) |
-| 2. Plan | In Progress | [Blueprint](../docs/02-plan.md), [ADRs](../docs/adr/), [Boundary linter](../scripts/lint-boundaries.ts) |
-| 3. Build | Pending | — |
-| 4. Test | Pending | — |
+| 2. Plan | Done | [Blueprint](../docs/02-plan.md), [ADRs](../docs/adr/), [Boundary linter](../scripts/lint-boundaries.ts) |
+| 3. Build | In Progress | [Replay runner](../src/core/chaos/replay.ts), [HTTP invariant probe](../src/core/invariant/probe.ts) |
+| 4. Test | In Progress | [Day 1 characterization](../tests/duplicate-burst.test.ts), [replay modes](../tests/replay-modes.test.ts), [invariant probes](../tests/invariant-probe.test.ts) |
 | 5. Review | In Progress | PR #1 P2 follow-up, [boundary linter regression tests](../tests/lint-boundaries.test.ts) |
 | 6. Document | Pending | — |
 | 7. Ship | Pending | — |
@@ -37,3 +37,4 @@ the task and log any escalation and its reason.
 | 1 | 2026-12-03 | 1. Understand | GPT-6.2 Sol | Unrecorded | ChatGPT Work Desktop | Stage 1 specification, repository rules, and Day 1 duplicate-burst characterization. | `npm test` exited 1 on Node v24.15.0 with `ERR_MODULE_NOT_FOUND` for `src/core/chaos/replay.ts`. 0 passed, 1 failed. |
 | 2 | 2026-12-03 | 2. Plan | GPT-6.2 Astra | High | ChatGPT Work Desktop | Escalated from Sol to Astra for core contracts, security boundaries, three ADRs and the AST linter. Enabled Node types. TypeScript 7 parses via Program and exposes `createSourceFile` via its AST factory. | `npm run lint:boundaries` exited 0 (no `src/`). In-memory checks passed for empty and allowed inputs and flagged all nine violations. `npm run typecheck` exited 1 only in `tests/duplicate-burst.test.ts` (TS2307 at line 5 for Stage 3 replay, TS7006 at lines 75 and 76). No Node type or linter errors. |
 | 3 | 2026-12-03 | 5. Review | GPT-6.2 Sol | Medium | GitHub @codex review + ChatGPT Work Desktop | Addressed PR #1's P2 `createRequire` finding. The [AST linter](../scripts/lint-boundaries.ts) resolves Node module import bindings and checks literal loads through bound and chained callers, including `.resolve`, against both existing rules. Added [regression tests](../tests/lint-boundaries.test.ts). | On Node v24.15.0, `npm run lint:boundaries` exited 0 (no `src/`). `node --test tests/lint-boundaries.test.ts` exited 0 (13 passed, 0 failed). `npm run typecheck` exited 1 with the three baseline diagnostics in `tests/duplicate-burst.test.ts` (TS2307 at 5:26 and TS7006 at 75:49 and 76:52). |
+| 4 | 2026-12-03 | 3. Build | GPT-6.2 Sol | Medium | ChatGPT Work Desktop | Merged [PR #1](https://github.com/Manjunath2005R/faultreplay/pull/1) as `58915e7` after a [clean `@codex review` on `aec4778`](https://github.com/Manjunath2005R/faultreplay/pull/1#issuecomment-7387354546). Added the [three-mode replay runner](../src/core/chaos/replay.ts) and [HTTP invariant probe](../src/core/invariant/probe.ts). The original characterization demonstrates a 1,500,000-paise credit across three overlapping 204 deliveries. The replay integration test reports that delta against the expected 500,000 paise. | On Node v24.15.0, `npm run typecheck` exited 0 with zero diagnostics. `npm run lint:boundaries` exited 0 and checked 2 TypeScript files in `src/`. `npm test` exited 0 with 29 passed and 0 failed across all four test files. |
