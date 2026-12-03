@@ -97,16 +97,20 @@ async function readResponse(response: Response): Promise<string> {
   const decoder = new TextDecoder();
   let remaining = MAX_RESPONSE_BYTES;
   let text = '';
+  let truncated = false;
   try {
-    while (remaining > 0) {
+    // Fetch keeps the request signal active while the body drains to EOF.
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (value.byteLength > remaining) truncated = true;
+      if (remaining === 0) continue;
       const chunk = value.subarray(0, remaining);
       text += decoder.decode(chunk, { stream: true });
       remaining -= chunk.byteLength;
     }
-    if (remaining === 0) await reader.cancel();
-    return text + decoder.decode();
+    // Flushing after truncation would replace a cut UTF-8 character with U+FFFD.
+    return truncated ? text : text + decoder.decode();
   } finally {
     reader.releaseLock();
   }

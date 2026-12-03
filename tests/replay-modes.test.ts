@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { RequestListener } from 'node:http';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runReplay } from '../src/core/chaos/replay.ts';
 import type { Cassette, Delivery } from '../src/core/chaos/replay.ts';
 
@@ -64,6 +65,60 @@ test('sequential replay waits for each response body and follows sequence order'
   ]);
   assert.ok(attempts[0].endTimeMs <= attempts[1].startTimeMs);
   assert.ok(attempts[1].endTimeMs <= attempts[2].startTimeMs);
+});
+
+test('sequential replay and its invariant wait for EOF after the telemetry cap', { timeout: 5_000 }, async (t) => {
+  const cap = 64 * 1024;
+  const prefix = 'a'.repeat(cap - 1);
+  const order: string[] = [];
+  let healthy = true;
+  const { baseUrl } = await listen(t, async (request, response) => {
+    if (request.url === '/state') {
+      order.push(`probe:${healthy}`);
+      response.end(JSON.stringify({ healthy }));
+    } else if (request.url === '/first') {
+      response.once('finish', () => order.push('first finished'));
+      response.writeHead(200).write(`${prefix}\u20acdiscarded`);
+      await delay(50);
+      healthy = false;
+      response.end();
+    } else {
+      order.push('second started');
+      response.writeHead(204).end();
+    }
+  });
+
+  const { attempts, invariants } = await runReplay({
+    cassette, mode: 'sequential', deliveries: [{ eventIndex: 0, sequence: 0 }, { eventIndex: 1, sequence: 1 }],
+  }, {
+    baseUrl, timeoutMs: 2_000, signal: t.signal,
+    invariants: [{ probe: { kind: 'http', path: '/state' }, pointer: '/healthy', compare: 'value', expected: true }],
+  });
+
+  assert.deepEqual(order, ['probe:true', 'first finished', 'second started', 'probe:false']);
+  assert.deepEqual(attempts.map(({ status, failureReason }) => [status, failureReason]), [[200, null], [204, null]]);
+  assert.ok(attempts[0].responseBody !== null);
+  assert.equal(Buffer.byteLength(attempts[0].responseBody, 'utf8'), cap - 1);
+  assert.ok(attempts[0].responseBody === prefix, 'telemetry must omit the partial UTF-8 character');
+  assert.deepEqual(invariants, [{
+    verdict: 'fail', passed: false, expected: true, actual: false, reason: 'State did not match expected value',
+  }]);
+});
+
+test('replay times out and closes a stalled response after the telemetry cap', { timeout: 5_000 }, async (t) => {
+  const closed = Promise.withResolvers<void>();
+  const { baseUrl } = await listen(t, (_request, response) => {
+    response.once('close', () => closed.resolve());
+    response.writeHead(200).write('a'.repeat(64 * 1024 + 1));
+  });
+
+  const { attempts } = await runReplay({
+    cassette, mode: 'sequential', deliveries: [{ eventIndex: 0, sequence: 0 }],
+  }, { baseUrl, timeoutMs: 250, signal: t.signal });
+
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].failureReason, 'Request timed out');
+  await closed.promise;
 });
 
 test('concurrent replay overlaps requests and refills the configured slots', { timeout: 5_000 }, async (t) => {
