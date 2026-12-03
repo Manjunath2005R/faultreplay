@@ -11,7 +11,7 @@ Run from the repo root with Node.js v24.15.0.
 | --- | --- |
 | `npm run typecheck` | Check strict TypeScript without emitting files. |
 | `npm test` | Run the native Node test runner. |
-| `npm run lint:boundaries` | Check import boundaries. Planned for Stage 2. |
+| `npm run lint:boundaries` | Check import boundaries. |
 
 During Stage 1 the characterization test is intentionally red because its
 replay module is scheduled for a later stage.
