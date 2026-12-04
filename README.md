@@ -34,7 +34,7 @@ npm run faultreplay -- --help
 npm run sandbox
 ```
 
-Open `http://127.0.0.1:<port>/` using the port printed in the terminal. Select **Duplicate Delivery Idempotency**, run the **Buggy** receiver, then rerun with **Fixed**. Compare the attempt statuses and the invariant delta. Stop the server with Ctrl+C.
+Open the loopback URL printed in the terminal. Select **Duplicate Delivery Idempotency**, run the **Buggy** receiver, then rerun with **Fixed**. Compare the attempt statuses and the invariant delta. Stop the server with Ctrl+C.
 
 ### CLI walkthrough
 
@@ -106,7 +106,9 @@ Both runnable artifacts fail explicitly if a recorded invariant cannot be reprod
 
 ## Live sandbox demo and evidence
 
-**Hosted Render URL** · Pending first deployment.
+[Open the live FaultReplay sandbox](https://faultreplay.onrender.com) · [Health endpoint](https://faultreplay.onrender.com/health)
+
+Render’s free tier spins down after inactivity. The first cold request may take about 30–50 seconds to respond.
 
 [The Render Blueprint](render.yaml) provisions one Free Web Service with Node 24, an HTTP health check at `/health`, and a listener on `0.0.0.0` using Render's `PORT`. It runs the same entry point as `npm run sandbox` directly so the Node process receives `SIGTERM`.
 
