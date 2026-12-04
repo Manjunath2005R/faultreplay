@@ -62,6 +62,12 @@ Entries describe planned locations as well as existing ones.
 - Use the same scenario to compare the failure and the verified fix.
 - Record the actual commands, outcomes, and deviations in the evidence row.
 
+## Pull Request and Scheduled Verification
+
+- Use [FaultReplay PR gate](.agents/skills/faultreplay-pr-gate/SKILL.md) for the pre-PR checklist.
+- See [Scheduled verification](.github/workflows/scheduled-verify.yml) for the
+  weekly and manually triggered regression and hosted sandbox checks.
+
 ## Code Review Rules
 
 For GitHub `@codex review`, report actionable regressions with severity, file
