@@ -7,11 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import type { ReplayPlan, ReplayResult } from '../src/core/chaos/replay.ts';
+import { exportRepro } from '../src/core/export/repro.ts';
+import type { ReproBundle } from '../src/core/export/repro.ts';
 import type { Json, InvariantCheck } from '../src/core/invariant/probe.ts';
 import { createHmacSigner } from '../src/core/signing/hmac.ts';
 
 const runFile = promisify(execFile);
+const shell = process.env.FAULTREPLAY_TEST_SHELL ?? (process.platform === 'win32' ? undefined : 'sh');
 
 test('contract diff reports escaped regressions and honors exact ignored subtrees', async () => {
   const { diffContract } = await import('../src/core/diff/contract.ts');
@@ -93,7 +97,6 @@ const replay: ReplayResult = {
 };
 
 test('repro renders three deterministic formats without sensitive data', async () => {
-  const { exportRepro } = await import('../src/core/export/repro.ts');
   const snapshot = structuredClone(plan);
   const bundle = exportRepro(plan, replay, checks);
   assert.deepEqual(bundle, exportRepro(plan, replay, checks));
@@ -123,7 +126,6 @@ test('repro renders three deterministic formats without sensitive data', async (
 });
 
 test('repro rejects unsafe request metadata', async () => {
-  const { exportRepro } = await import('../src/core/export/repro.ts');
   const unsafePlan = structuredClone(plan);
   unsafePlan.cassette.events[0].path = '/events\r\nX-Injected: yes';
   assert.throws(() => exportRepro(unsafePlan, replay, checks), /Invalid cassette/);
@@ -133,7 +135,6 @@ test('repro rejects unsafe request metadata', async () => {
 });
 
 test('standalone repro preserves raw bytes, signs at runtime, and checks the business delta', async (t) => {
-  const { exportRepro } = await import('../src/core/export/repro.ts');
   const secret = 'runtime-stripe-key';
   const signer = createHmacSigner(plan.signer!, { resolveSecret: () => secret });
   const received: Buffer[] = [];
@@ -177,7 +178,6 @@ test('standalone repro preserves raw bytes, signs at runtime, and checks the bus
   await assert.rejects(runFile(process.execPath, ['--test', artifact], { env, timeout: 10_000 }),
     (error: { code: number; stdout: string }) => error.code === 1 && /Business invariant 1 failed/.test(error.stdout));
   assert.equal(balance, 1_000_000);
-  const shell = process.env.FAULTREPLAY_TEST_SHELL ?? (process.platform === 'win32' ? undefined : 'sh');
   if (shell) {
     fixed = true;
     balance = 0;
@@ -187,5 +187,108 @@ test('standalone repro preserves raw bytes, signs at runtime, and checks the bus
     await runFile(shell, [shellArtifact], { env, timeout: 10_000 });
     assert.deepEqual(received.map((body) => body.toString('utf8')).sort(),
       [rawBodyUtf8, '{"private":"[REDACTED]"}'].sort());
+    fixed = false;
+    balance = 0;
+    await assert.rejects(runFile(shell, [shellArtifact], { env, timeout: 10_000 }),
+      (error: { code: number; stderr: string }) => error.code === 1 && /Business invariant 1 failed/.test(error.stderr));
+    assert.equal(balance, 1_000_000);
   }
+});
+
+const walletPlan: ReplayPlan = {
+  mode: 'concurrent', concurrency: 3,
+  deliveries: [0, 1, 2].map((sequence) => ({ eventIndex: 0, sequence })),
+  cassette: {
+    version: 1, redact: { headers: [], jsonPointers: [] },
+    events: [{ eventId: 'credit-1', method: 'POST', path: '/events', headers: {},
+      rawBodyUtf8: '{"amount":500000}' }],
+  },
+};
+const walletReplay: ReplayResult = {
+  attempts: walletPlan.deliveries.map(({ sequence }) => ({
+    attemptIndex: sequence, eventId: 'credit-1', sequence, startTimeMs: 0, endTimeMs: 1,
+    status: 204, failureReason: null, responseBody: '',
+  })),
+  invariants: [{ verdict: 'fail', passed: false, expected: 500_000, actual: 1_500_000,
+    reason: 'State did not match expected value' }],
+};
+
+async function assertIncompleteRepros(t: TestContext, bundle: ReproBundle, reasons: RegExp[], state?: Json) {
+  const formats = [
+    { name: 'Node', command: process.execPath, args: ['--test'], file: 'repro.test.mjs', source: bundle.nodeTest },
+    { name: 'shell/cURL', command: shell, args: [], file: 'repro.sh', source: bundle.curl },
+  ];
+  for (const { name, command, args, file, source } of formats) {
+    await t.test(name, { skip: !command && 'POSIX shell unavailable' }, async (t) => {
+      const requests: string[] = [];
+      const server = createServer(async (request, response) => {
+        if (request.method === 'GET' && request.url === '/state' && state !== undefined) {
+          response.end(JSON.stringify(state));
+          return;
+        }
+        request.setEncoding('utf8');
+        let body = '';
+        for await (const chunk of request) body += chunk;
+        requests.push(request.method + ' ' + request.url + ' ' + body);
+        response.writeHead(204).end();
+      });
+      server.listen(0, '127.0.0.1');
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const env: NodeJS.ProcessEnv = { ...process.env, FAULTREPLAY_TARGET: 'http://127.0.0.1:' + address.port };
+      delete env.NODE_TEST_CONTEXT;
+      const directory = await mkdtemp(join(tmpdir(), 'faultreplay-incomplete-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const artifact = join(directory, file);
+      await writeFile(artifact, source);
+      await assert.rejects(runFile(command!, [...args, artifact], { env, timeout: 10_000 }),
+        (error: { code: number; stdout: string; stderr: string }) => {
+          assert.equal(error.code, 1);
+          const output = error.stdout + error.stderr;
+          assert.match(output, /Incomplete invariant verification/i);
+          assert.match(output, /HTTP status alone is insufficient/);
+          for (const reason of reasons) assert.match(output, reason);
+          assert.doesNotMatch(output, /^(?:ok\b|✔).*FaultReplay business invariant/m);
+          return true;
+        });
+      assert.deepEqual(requests, Array<string>(3).fill('POST /events {"amount":500000}'));
+    });
+  }
+}
+
+test('repros fail after delivering the wallet burst when the recorded check is omitted', async (t) => {
+  await assertIncompleteRepros(t, exportRepro(walletPlan, walletReplay), [/check 1.*no check supplied/i]);
+});
+
+test('repros fail after dispatch for excluded predicate, hook, and sensitive checks', async (t) => {
+  const sentinel = 'sensitive-expected-value-sentinel';
+  const excluded: InvariantCheck[] = [
+    { ...checks[0], predicate: () => false },
+    { ...checks[0], probe: { kind: 'cli-hook', hookId: 'wallet-check' } },
+    { ...checks[0], pointer: '/password', compare: 'value', expected: sentinel },
+  ];
+  const recorded: ReplayResult = {
+    ...walletReplay,
+    invariants: [
+      { verdict: 'fail', passed: false, expected: 500_000, actual: 1_500_000, reason: 'State did not satisfy predicate' },
+      { verdict: 'error', passed: false, expected: 500_000, actual: null, reason: 'State probe requires an HTTP endpoint' },
+      { verdict: 'pass', passed: true, expected: sentinel, actual: sentinel, reason: null },
+    ],
+  };
+  const bundle = exportRepro(walletPlan, recorded, excluded);
+  await assertIncompleteRepros(t, bundle,
+    [/check 1.*predicate/i, /check 2.*hook/i, /check 3.*(?:sensitive|redacted)/i]);
+  for (const format of Object.values(bundle)) assert.ok(!format.includes(sentinel));
+});
+
+test('repros fail when a supplied check mismatches one recorded check and another is missing', async (t) => {
+  const recorded: ReplayResult = {
+    ...walletReplay, invariants: [...walletReplay.invariants, { verdict: 'pass', passed: true,
+      expected: 2, actual: 2, reason: null }],
+  };
+  const replacement: InvariantCheck = { ...checks[0], compare: 'value', expected: 1 };
+  await assertIncompleteRepros(t, exportRepro(walletPlan, recorded, [replacement]),
+    [/check 1.*does not match/i, /check 2.*no check supplied/i], { balance: 1 });
 });

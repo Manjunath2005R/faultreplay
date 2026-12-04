@@ -145,6 +145,7 @@ async function reproduce() {
     active.add(pending);
   }
   await Promise.all(active);
+  if (data.incompleteInvariant) throw new Error(data.incompleteInvariant);
   const after = await Promise.all(data.assertions.map((check) => readState(base, check, check.index)));
   for (const [sequence, status] of expected) {
     assert(observed[sequence] === status, 'HTTP status differed for delivery ' + sequence);

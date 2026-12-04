@@ -1,6 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { isCassettePath, toReplayPlan } from '../cassette/store.ts';
 import type { ReplayPlan, ReplayResult } from '../chaos/replay.ts';
-import type { InvariantCheck, Json } from '../invariant/probe.ts';
+import type { InvariantCheck, InvariantResult, Json } from '../invariant/probe.ts';
 import { createHmacSigner, providerSigningHeaders } from '../signing/hmac.ts';
 import type { SignerConfig } from '../signing/hmac.ts';
 import { renderReproProgram } from './program.ts';
@@ -24,10 +25,10 @@ function escapePointer(key: string): string {
 }
 
 function redactJson(value: Json, selected: (pointer: string, key: string) => boolean, root = '') {
-  let changed = false;
+  let redacted = false;
   function visit(current: Json, pointer: string, key: string): Json {
-    if (selected(pointer, key)) {
-      changed ||= current !== REDACTED;
+    if (selected(pointer, key) || current === REDACTED) {
+      redacted = true;
       return REDACTED;
     }
     if (Array.isArray(current)) return current.map((item, index) => visit(item, pointer + '/' + index, String(index)));
@@ -38,7 +39,7 @@ function redactJson(value: Json, selected: (pointer: string, key: string) => boo
     return current;
   }
   const sanitized = visit(value, root, '');
-  return { value: sanitized, changed };
+  return { value: sanitized, redacted };
 }
 
 // The store has validated the JSON. Visit each source member, including
@@ -113,7 +114,7 @@ function markdownJson(value: unknown): string {
   return JSON.stringify(value, null, 2).replaceAll('`', '\\u0060').replaceAll('<', '\\u003c');
 }
 
-/** Render portable artifacts using a redacted cassette and runtime-only signing keys. */
+/** Render redacted artifacts. Supply the original invariant checks in replay order. */
 export function exportRepro(
   plan: ReplayPlan,
   replay: ReplayResult,
@@ -176,23 +177,47 @@ export function exportRepro(
       sensitivePaths.some((path) => pointer === path || pointer.startsWith(path + '/')), root);
   };
 
-  const assertions = checks.flatMap(({ probe, pointer, compare, expected, predicate }, index) => {
-    if (probe.kind !== 'http' || predicate) return [];
+  function omissionReason(check: InvariantCheck | undefined, result: InvariantResult | undefined) {
+    if (!check) return 'no check supplied';
+    const { probe, predicate, pointer, compare, expected } = check;
+    if (probe.kind !== 'http' || result?.reason === 'State probe requires an HTTP endpoint') {
+      return 'custom hook is not portable';
+    }
+    if (predicate || result?.reason === 'State did not satisfy predicate' || result?.reason === 'State predicate threw an error') {
+      return 'predicate is not portable';
+    }
     if (!isCassettePath(probe.path) || !validPointer(pointer) || (compare !== 'value' && compare !== 'delta')) {
       throw new TypeError('Invalid HTTP invariant in repro');
     }
-    if (redactState(expected, pointer).changed) return [];
-    return [{ index, path: probe.path, pointer, compare, expected }];
-  });
+    if (redactState(expected, pointer).redacted) return 'expected state is sensitive or redacted';
+    if (result && (!isDeepStrictEqual(expected, result.expected) ||
+        (result.verdict !== 'error' && result.passed !== isDeepStrictEqual(expected, result.actual)))) {
+      return 'supplied check does not match the recorded outcome';
+    }
+    return null;
+  }
+
+  const omissions: string[] = [];
+  const assertions: { index: number; path: string; pointer: string; compare: InvariantCheck['compare']; expected: Json }[] = [];
+  for (let index = 0; index < Math.max(checks.length, replay.invariants.length); index++) {
+    const check = checks[index];
+    const reason = omissionReason(check, replay.invariants[index]);
+    if (reason) omissions.push(`check ${index + 1} (${reason})`);
+    else if (check.probe.kind === 'http') {
+      assertions.push({ index, path: check.probe.path, pointer: check.pointer, compare: check.compare, expected: check.expected });
+    }
+  }
+  const incompleteInvariant = omissions.length ?
+    'Incomplete invariant verification. Could not verify ' + omissions.join(', ') +
+    ' portably. HTTP status alone is insufficient to verify business state.' : null;
   const byIndex = new Map(assertions.map((check) => [check.index, check]));
   const invariants = replay.invariants.map(({ verdict, expected, actual, reason }, index) => {
-    const pointer = checks[index]?.pointer ?? '';
     const check = byIndex.get(index);
     return {
       index,
       verdict,
-      expected: redactState(expected, pointer).value,
-      actual: redactState(actual, pointer).value,
+      expected: check ? redactState(expected, check.pointer).value : REDACTED,
+      actual: check ? redactState(actual, check.pointer).value : REDACTED,
       reason: reason === 'State did not match expected value' || reason === 'State did not satisfy predicate' ?
         reason : verdict === 'error' ? 'State probe or comparison failed' : verdict === 'fail' ? 'State assertion failed' : null,
       check: check ? { path: check.path, pointer: check.pointer, compare: check.compare } : null,
@@ -208,7 +233,7 @@ export function exportRepro(
     changedPayloads,
   };
   const metadata = { scenario, attempts, invariants };
-  const program = { ...metadata, cassette, signer, assertions, timeoutMs };
+  const program = { ...metadata, cassette, signer, assertions, timeoutMs, incompleteInvariant };
   const nodeTest = renderReproProgram(program, false);
   // A quoted delimiter disables shell expansion. The input JSON is encoded on
   // one source line, so payload text cannot create a closing delimiter.
@@ -223,7 +248,7 @@ export function exportRepro(
       'The cURL export runs the same schedule from a POSIX shell with Node.js and cURL.',
     ...(changedPayloads.length ? ['', 'Payload redaction changed the bodies at the listed cassette indices. ' +
       'The repro signs the sanitized bytes.'] : []),
-    ...(invariants.some(({ check }) => !check) ? ['', 'Some recorded invariants lack a portable assertion.'] : []),
+    ...(incompleteInvariant ? ['', incompleteInvariant] : []),
     '', '## Scenario and observed outcome', '', '```json', markdownJson(metadata), '```', '',
   ];
   return { nodeTest, curl, agentFixBriefMarkdown: lines.join('\n') };
