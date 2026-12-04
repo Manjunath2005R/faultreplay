@@ -121,6 +121,66 @@ test('captures and re-signs exact bytes without persisting credentials or query 
   assert.deepEqual(seen[1], { body: original, url: '/hook', auth: undefined, cookie: undefined, valid: true, hop: undefined });
 });
 
+test('preserves duplicate webhook identity through cassette capture and signed replay', async (t) => {
+  const capture = await backend(t, (req, res) => {
+    req.once('end', () => res.writeHead(204).end());
+    req.resume();
+  });
+  const recorder = createRecorder({ upstream: capture.url });
+  t.after(() => recorder.stop());
+  const address = await recorder.start();
+  const body = Buffer.from('{ "credit": 100 }\n');
+  const headers: Record<string, string>[] = [
+    { 'Webhook-Id': 'msg_dup_001' },
+    { 'webhook-id': 'msg_dup_001' },
+    { 'webhook-id': 'msg_unique_002' },
+    {},
+  ];
+  for (const deliveryHeaders of headers) {
+    assert.equal((await post(address, body, deliveryHeaders)).status, 204);
+  }
+
+  const file = await cassetteFile(t);
+  await saveCassette(file, recorder.cassette);
+  const stored = await readFile(file, 'utf8');
+  const expectedIds = ['event-1', 'event-1', 'event-2', 'event-3'];
+  assert.deepEqual(JSON.parse(stored).events.map((event: { eventId: string }) => event.eventId), expectedIds);
+  assert.doesNotMatch(stored, /msg_dup_001|msg_unique_002/);
+
+  const cassette = await loadCassette(file);
+  const config: SignerConfig = { provider: 'standard-webhooks', secretRefs: ['test'], toleranceSeconds: 0 };
+  const runtime = { resolveSecret: () => 'whsec_' + Buffer.from('replay-fixture-key').toString('base64'),
+    nowSeconds: () => 456 };
+  const verifier = createHmacSigner(config, runtime);
+  const verifiedIds: string[] = [];
+  const appliedIds = new Set<string>();
+  let balance = 0;
+  const replay = await backend(t, async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    const id = req.headers['webhook-id'];
+    if (typeof id !== 'string' || !verifier.verify(bytes, req.headers)) {
+      res.writeHead(401).end();
+      return;
+    }
+    verifiedIds.push(id);
+    if (!appliedIds.has(id)) {
+      balance += JSON.parse(bytes.toString('utf8')).credit;
+      appliedIds.add(id);
+    }
+    res.writeHead(204).end();
+  });
+
+  const result = await runReplay(toReplayPlan(cassette, config), { baseUrl: replay.url, ...runtime });
+  assert.deepEqual(result.attempts.map(({ sequence, eventId, status }) => [sequence, eventId, status]), [
+    [0, 'event-1', 204], [1, 'event-1', 204], [2, 'event-2', 204], [3, 'event-3', 204],
+  ]);
+  assert.deepEqual(verifiedIds, expectedIds);
+  assert.deepEqual([...appliedIds], ['event-1', 'event-2', 'event-3']);
+  assert.equal(balance, 300);
+});
+
 test('passes through redirects and rejects unsupported or oversized traffic', async (t) => {
   const paths: (string | undefined)[] = [];
   const { url } = await backend(t, (req, res) => {

@@ -84,6 +84,7 @@ export function createRecorder(options: RecorderOptions) {
   sensitiveHeaders.forEach((name) => validateHeaderName(name));
   const cassette: Cassette = { version: 1, redact: { headers: [], jsonPointers: [] }, events: [] };
   const startedAt = performance.now();
+  const eventIdsByWebhookId = new Map<string, string>();
   let nextEvent = 1;
 
   async function handle(client: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -122,7 +123,6 @@ export function createRecorder(options: RecorderOptions) {
     }
     if (response.destroyed) return;
 
-    const eventId = 'event-' + nextEvent++;
     const startTimeMs = performance.now() - startedAt;
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -152,6 +152,13 @@ export function createRecorder(options: RecorderOptions) {
       const responseHeaders = forwardHeaders(incoming);
       const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
       if (status < 300 || status >= 400) {
+        // Only a single unambiguous header value can identify a duplicate.
+        const values = client.headersDistinct['webhook-id'];
+        const webhookId = values?.length === 1 ? values[0].trim() : '';
+        const hasIdentity = webhookId !== '' && !webhookId.includes(',');
+        const existingId = hasIdentity ? eventIdsByWebhookId.get(webhookId) : undefined;
+        const eventId = existingId ?? 'event-' + nextEvent++;
+        if (hasIdentity && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
         const sanitized = redactHeaders(recordedHeaders(originalHeaders), sensitiveHeaders);
         cassette.events.push({ eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
         cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
