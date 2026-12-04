@@ -34,7 +34,7 @@ npm run faultreplay -- --help
 npm run sandbox
 ```
 
-Open the loopback URL printed in the terminal. Select **Duplicate Delivery Idempotency**, run the **Buggy** receiver, then rerun with **Fixed**. Compare the attempt statuses and the invariant delta. Stop the server with Ctrl+C.
+Open `http://127.0.0.1:<port>/` using the port printed by `FaultReplay sandbox listening on port <port>`. Select **Duplicate Delivery Idempotency**, run the **Buggy** receiver, then rerun with **Fixed**. Compare the attempt statuses and the invariant delta. Stop the server with Ctrl+C.
 
 ### CLI walkthrough
 
