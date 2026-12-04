@@ -221,3 +221,48 @@ test('a session budget counts probes as well as deliveries and issues a new run 
   assert.equal(rejected.status, 429);
   await rejected.text();
 });
+
+async function loadCookieLessPages(api: Awaited<ReturnType<typeof start>>) {
+  for (let index = 0; index < 1_100; index++) {
+    const page = await api.get('/');
+    assert.equal(page.status, 200);
+    await page.arrayBuffer();
+  }
+}
+
+test('1,100 cookie-less page loads leave room for a fresh visitor to run an experiment', async (t) => {
+  const api = await start(t);
+  await loadCookieLessPages(api);
+
+  const page = await api.get('/');
+  assert.equal(page.status, 200);
+  const cookie = page.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(cookie);
+  await page.arrayBuffer();
+
+  const response = await api.post(JSON.stringify(duplicate), cookie);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('set-cookie'), null);
+  const result = await response.json();
+  assert.equal(result.attempts.length, 3);
+  assert.equal(result.invariants[0].actual, 1_500_000);
+});
+
+test('1,100 cookie-less page loads preserve an existing visitor’s exhausted request budget', async (t) => {
+  const api = await start(t);
+  const page = await api.get('/');
+  const cookie = page.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(cookie);
+  await page.arrayBuffer();
+
+  for (const deliveries of [10, 10, 4]) {
+    const response = await api.post(JSON.stringify({ ...duplicate, deliveries }), cookie);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).attempts.length, deliveries);
+  }
+  await loadCookieLessPages(api);
+
+  const rejected = await api.post(JSON.stringify(duplicate), cookie);
+  assert.equal(rejected.status, 429);
+  assert.deepEqual(await rejected.json(), { error: 'Session request budget exceeded' });
+});

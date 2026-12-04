@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -34,28 +34,40 @@ async function readBody(request: IncomingMessage): Promise<string | null> {
 
 export function createSandboxServer() {
   requireDirectTransport();
+  const sessionKey = randomBytes(32);
   const sessions = new Map<string, Session>();
   const activeRuns = new Set<Promise<void>>();
   let closing: Promise<void> | undefined;
 
-  function getSession(request: IncomingMessage, response: ServerResponse, now: number) {
-    for (const [id, session] of sessions) {
-      if (!session.running && now - session.lastSeen >= SESSION_IDLE_MS) sessions.delete(id);
-    }
+  function signSessionId(id: string) {
+    return createHmac('sha256', sessionKey).update(id).digest();
+  }
+
+  function getSessionId(request: IncomingMessage, response: ServerResponse) {
     const cookie = request.headers.cookie?.split(';').map((part) => part.trim())
       .find((part) => part.startsWith(SESSION_COOKIE + '='));
-    const id = cookie?.slice(SESSION_COOKIE.length + 1);
-    const existing = id && sessions.get(id);
+    const parts = cookie?.slice(SESSION_COOKIE.length + 1).match(/^([0-9a-f-]{36})\.([0-9a-f]{64})$/);
+    if (parts && timingSafeEqual(signSessionId(parts[1]), Buffer.from(parts[2], 'hex'))) return parts[1];
+
+    const id = randomUUID();
+    const signature = signSessionId(id).toString('hex');
+    const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    response.setHeader('set-cookie', `${SESSION_COOKIE}=${id}.${signature}; Path=/; HttpOnly; SameSite=Strict${secure}`);
+    return id;
+  }
+
+  function getRunSession(id: string, now: number) {
+    for (const [sessionId, session] of sessions) {
+      if (!session.running && now - session.lastSeen >= SESSION_IDLE_MS) sessions.delete(sessionId);
+    }
+    const existing = sessions.get(id);
     if (existing) {
       existing.lastSeen = now;
       return existing;
     }
     if (sessions.size >= MAX_SESSIONS) return undefined;
-    const newId = randomUUID();
     const session = { lastSeen: now, charges: [], running: false };
-    sessions.set(newId, session);
-    const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-    response.setHeader('set-cookie', `${SESSION_COOKIE}=${newId}; Path=/; HttpOnly; SameSite=Strict${secure}`);
+    sessions.set(id, session);
     return session;
   }
 
@@ -87,7 +99,7 @@ export function createSandboxServer() {
       return;
     }
     const now = performance.now();
-    const session = getSession(request, response, now);
+    const session = getRunSession(getSessionId(request, response), now);
     const cost = runRequestCost(input);
     if (!session || session.running) {
       json(response, 429, { error: 'Session limit reached' });
@@ -130,7 +142,9 @@ export function createSandboxServer() {
       } else if (request.method === 'GET' && request.url === '/health') {
         json(response, 200, { status: 'ok' });
       } else if (request.method === 'GET' && request.url === '/') {
-        getSession(request, response, performance.now());
+        const session = sessions.get(getSessionId(request, response));
+        const now = performance.now();
+        if (session && (session.running || now - session.lastSeen < SESSION_IDLE_MS)) session.lastSeen = now;
         response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(sandboxHtml);
       } else if (request.method === 'POST' && request.url === '/api/run') {
         void handleRun(request, response);
