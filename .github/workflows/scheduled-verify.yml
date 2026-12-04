@@ -1,0 +1,93 @@
+name: Scheduled verification
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint:boundaries
+      - run: npm test
+
+  live-sandbox-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Verify Render sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { setTimeout as delay } from 'node:timers/promises';
+
+          const baseUrl = 'https://faultreplay.onrender.com';
+          const deadline = performance.now() + 90_000;
+
+          function request(path, options = {}, timeout = 10_000) {
+            return fetch(baseUrl + path, {
+              ...options,
+              redirect: 'manual',
+              signal: AbortSignal.timeout(timeout),
+            });
+          }
+
+          let healthy = false;
+          for (let backoff = 1_000; performance.now() < deadline; backoff = Math.min(backoff * 2, 5_000)) {
+            try {
+              const remaining = Math.ceil(deadline - performance.now());
+              const health = await request('/health', {}, Math.min(10_000, remaining));
+              if (health.status !== 200) {
+                await health.body?.cancel();
+                throw new Error(`HTTP ${health.status}`);
+              }
+              assert.deepEqual(await health.json(), { status: 'ok' }, 'Unexpected health response');
+              healthy = true;
+              break;
+            } catch (error) {
+              console.warn(`GET /health attempt failed: ${error.message}`);
+              await delay(Math.max(0, Math.min(backoff, deadline - performance.now())));
+            }
+          }
+          assert.ok(healthy, 'GET /health did not return HTTP 200 with {"status":"ok"} within 90 seconds');
+          console.log('GET /health returned HTTP 200 with {"status":"ok"}');
+
+          const page = await request('/');
+          await page.body?.cancel();
+          assert.equal(page.status, 200, 'GET / status');
+          assert.ok(page.headers.get('Content-Security-Policy')?.trim(), 'Missing Content-Security-Policy');
+          assert.equal(page.headers.get('X-Content-Type-Options'), 'nosniff', 'X-Content-Type-Options');
+          assert.equal(page.headers.get('X-Frame-Options'), 'DENY', 'X-Frame-Options');
+          console.log('GET / returned HTTP 200 with CSP, nosniff, and DENY');
+
+          const rejected = await request('/api/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              scenario: 'duplicate-delivery',
+              receiver: 'buggy',
+              targetUrl: 'https://faultreplay.invalid/',
+            }),
+          });
+          await rejected.body?.cancel();
+          assert.equal(rejected.status, 400, 'POST /api/run must reject an arbitrary targetUrl');
+          console.log('POST /api/run rejected an arbitrary targetUrl with HTTP 400');
+          NODE
