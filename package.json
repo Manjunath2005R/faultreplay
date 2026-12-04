@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "faultreplay": "node src/cli/index.ts",
+    "sandbox": "node src/sandbox/server.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "lint:boundaries": "node scripts/lint-boundaries.ts"
