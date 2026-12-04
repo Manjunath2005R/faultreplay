@@ -1,0 +1,212 @@
+import { createServer, request, validateHeaderName } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { decodeJsonBody, isCassettePath, redactHeaders } from '../cassette/store.ts';
+import type { Cassette } from '../cassette/store.ts';
+
+export interface RecorderResponse {
+  path: string;
+  status: number;
+  headers: Record<string, string>;
+  redactedHeaders: string[];
+  startTimeMs: number;
+  endTimeMs: number;
+}
+
+export interface RecorderOptions {
+  upstream: string | URL;
+  port?: number;
+  maxRequestBytes?: number;
+  maxResponseBytes?: number;
+  timeoutMs?: number;
+  sensitiveHeaders?: readonly string[];
+  onResponse?: (response: RecorderResponse) => void;
+}
+
+const hopByHopHeaders = [
+  'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
+];
+
+function forwardHeaders(message: IncomingMessage): string[] {
+  const connection = message.headers.connection?.split(',').map((name) => name.trim().toLowerCase()) ?? [];
+  const excluded = new Set([...hopByHopHeaders, ...connection]);
+  const headers: string[] = [];
+  for (let i = 0; i < message.rawHeaders.length; i += 2) {
+    const name = message.rawHeaders[i];
+    if (!excluded.has(name.toLowerCase())) headers.push(name, message.rawHeaders[i + 1]);
+  }
+  return headers;
+}
+
+function recordedHeaders(raw: string[]): Record<string, string> {
+  const headers = new Map<string, string>();
+  for (let i = 0; i < raw.length; i += 2) {
+    const name = raw[i].toLowerCase();
+    const previous = headers.get(name);
+    headers.set(name, previous === undefined ? raw[i + 1] : previous + ', ' + raw[i + 1]);
+  }
+  return Object.fromEntries(headers);
+}
+
+async function readBounded(message: IncomingMessage, limit: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of message) {
+    size += chunk.length;
+    if (size > limit) throw new RangeError('Body exceeds configured size limit');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+function positiveInteger(value: number, name: string, max = Number.MAX_SAFE_INTEGER): number {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > max) throw new RangeError('Invalid ' + name);
+  return value;
+}
+
+function rejectRequest(response: ServerResponse, status: number, reason: string): void {
+  if (response.destroyed) return;
+  response.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(reason);
+}
+
+export function createRecorder(options: RecorderOptions) {
+  const upstream = new URL(options.upstream);
+  if (upstream.protocol !== 'http:' || upstream.username || upstream.password ||
+    upstream.pathname !== '/' || upstream.search || upstream.hash) {
+    throw new TypeError('Recorder upstream must be an HTTP origin without credentials');
+  }
+  const port = options.port ?? 0;
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new RangeError('Invalid recorder port');
+  const requestLimit = positiveInteger(options.maxRequestBytes ?? 1024 * 1024, 'maxRequestBytes');
+  const responseLimit = positiveInteger(options.maxResponseBytes ?? 1024 * 1024, 'maxResponseBytes');
+  const timeoutMs = positiveInteger(options.timeoutMs ?? 5_000, 'timeoutMs', 0x7fff_ffff);
+  const sensitiveHeaders = [...options.sensitiveHeaders ?? []];
+  sensitiveHeaders.forEach((name) => validateHeaderName(name));
+  const cassette: Cassette = { version: 1, redact: { headers: [], jsonPointers: [] }, events: [] };
+  const startedAt = performance.now();
+  let nextEvent = 1;
+
+  async function handle(client: IncomingMessage, response: ServerResponse): Promise<void> {
+    const target = client.url ?? '';
+    const path = target.split('?', 1)[0];
+    if (client.httpVersion !== '1.1' || !isCassettePath(path) || target.includes('#')) {
+      return rejectRequest(response, 400, 'Expected an HTTP/1.1 origin-form request');
+    }
+    if (client.method !== 'POST') return rejectRequest(response, 405, 'Expected POST');
+    if (client.headers['transfer-encoding'] !== undefined) {
+      return rejectRequest(response, 400, 'Streaming requests are unsupported');
+    }
+    if (client.headers['content-encoding'] !== undefined && client.headers['content-encoding'].toLowerCase() !== 'identity') {
+      return rejectRequest(response, 415, 'Compressed requests are unsupported');
+    }
+    const mediaType = client.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (mediaType !== 'application/json' && !/^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType ?? '')) {
+      return rejectRequest(response, 415, 'Expected a JSON content type');
+    }
+    if (Number(client.headers['content-length']) > requestLimit) {
+      return rejectRequest(response, 413, 'Request body exceeds configured size limit');
+    }
+
+    let body: Buffer;
+    try {
+      body = await readBounded(client, requestLimit);
+    } catch (error) {
+      if (error instanceof RangeError) rejectRequest(response, 413, 'Request body exceeds configured size limit');
+      return;
+    }
+    let rawBodyUtf8: string;
+    try {
+      rawBodyUtf8 = decodeJsonBody(body);
+    } catch (error) {
+      return rejectRequest(response, 400, (error as Error).message);
+    }
+    if (response.destroyed) return;
+
+    const eventId = 'event-' + nextEvent++;
+    const startTimeMs = performance.now() - startedAt;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
+    response.once('close', abort);
+    try {
+      const originalHeaders = forwardHeaders(client);
+      const headers: string[] = [];
+      for (let i = 0; i < originalHeaders.length; i += 2) {
+        if (originalHeaders[i].toLowerCase() !== 'expect') headers.push(originalHeaders[i], originalHeaders[i + 1]);
+      }
+      if (!Object.hasOwn(recordedHeaders(headers), 'content-length')) headers.push('Content-Length', String(body.length));
+      const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+        const outbound = request(upstream, {
+          method: 'POST', path: target, headers, agent: false, signal: controller.signal,
+        }, resolve);
+        outbound.once('error', reject);
+        outbound.once('upgrade', (_message, socket) => {
+          socket.destroy();
+          reject(new Error('Upstream upgrades are unsupported'));
+        });
+        outbound.end(body);
+      });
+      // Responses are forwarded as bounded bytes and never decoded or persisted.
+      const responseBody = await readBounded(incoming, responseLimit);
+      const status = incoming.statusCode!;
+      const responseHeaders = forwardHeaders(incoming);
+      const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
+      if (status < 300 || status >= 400) {
+        const sanitized = redactHeaders(recordedHeaders(originalHeaders), sensitiveHeaders);
+        cassette.events.push({ eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
+        cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
+      }
+      response.writeHead(status, responseHeaders).end(responseBody);
+      options.onResponse?.({
+        path, status, headers: recordedResponse.headers, redactedHeaders: recordedResponse.redacted,
+        startTimeMs, endTimeMs: performance.now() - startedAt,
+      });
+    } catch {
+      if (response.headersSent) return;
+      if (controller.signal.reason === 'timeout') rejectRequest(response, 504, 'Upstream timed out');
+      else rejectRequest(response, 502, 'Upstream request failed or response exceeded configured size limit');
+    } finally {
+      clearTimeout(timer);
+      response.removeListener('close', abort);
+    }
+  }
+
+  const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000, connectionsCheckingInterval: 1_000 },
+    (client, response) => {
+      handle(client, response).catch(() => rejectRequest(response, 500, 'Recorder request failed'));
+    });
+  let starting: Promise<URL> | undefined;
+  let stopping: Promise<void> | undefined;
+
+  function start(): Promise<URL> {
+    if (stopping) return stopping.then(start);
+    starting ??= new Promise<URL>((resolve, reject) => {
+      const onError = (error: Error) => reject(error);
+      server.once('error', onError);
+      server.listen(port, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        const address = server.address();
+        if (address && typeof address === 'object') resolve(new URL('http://127.0.0.1:' + address.port));
+        else reject(new Error('Recorder did not bind a TCP port'));
+      });
+    }).catch((error) => {
+      starting = undefined;
+      throw error;
+    });
+    return starting;
+  }
+
+  function stop(): Promise<void> {
+    if (!starting) return Promise.resolve();
+    stopping ??= starting.then(() => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    }), () => {}).finally(() => {
+      starting = undefined;
+      stopping = undefined;
+    });
+    return stopping;
+  }
+
+  return { cassette, start, stop };
+}

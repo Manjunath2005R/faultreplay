@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { createServer, request } from 'node:http';
+import type { RequestListener } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { createRecorder } from '../src/core/recorder/proxy.ts';
+import { loadCassette, saveCassette, toReplayPlan } from '../src/core/cassette/store.ts';
+import { runReplay } from '../src/core/chaos/replay.ts';
+import { createHmacSigner } from '../src/core/signing/hmac.ts';
+import type { SignerConfig } from '../src/core/signing/hmac.ts';
+
+async function backend(t: TestContext, listener: RequestListener) {
+  const server = createServer(listener);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => {
+    if (!server.listening) return;
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  return { server, url: new URL('http://127.0.0.1:' + address.port) };
+}
+
+async function cassetteFile(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'faultreplay-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return join(directory, 'cassette.json');
+}
+
+function post(url: URL, body: Buffer, headers: Record<string, string> = {}) {
+  return new Promise<{ status: number | undefined; headers: import('node:http').IncomingHttpHeaders; body: string }>(
+    (resolve, reject) => {
+      const req = request(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(body.length), ...headers },
+      }, async (res) => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() });
+        } catch (error) {
+          reject(error);
+        }
+      });
+      req.on('error', reject);
+      req.end(body);
+    },
+  );
+}
+
+test('captures and re-signs exact bytes without persisting credentials or query strings', async (t) => {
+  const original = Buffer.from('{ "total" : "₹",\n  "id": 12 }\n');
+  const config: SignerConfig = { provider: 'hmac-sha256', secretRefs: ['test'], toleranceSeconds: 0 };
+  const liveRuntime = { resolveSecret: () => 'live-fixture-key', nowSeconds: () => 123 };
+  const replayRuntime = { resolveSecret: () => 'replay-fixture-key', nowSeconds: () => 456 };
+  const live = createHmacSigner(config, liveRuntime);
+  const replay = createHmacSigner(config, replayRuntime);
+  const signed = live.sign(original);
+  const seen: { body: Buffer; url?: string; auth?: string; cookie?: string; valid: boolean; hop?: string | string[] }[] = [];
+  const { url } = await backend(t, async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const verifier = seen.length === 0 ? live : replay;
+    seen.push({
+      body, url: req.url, auth: req.headers.authorization, cookie: req.headers.cookie,
+      valid: verifier.verify(body, req.headers), hop: req.headers['x-hop'],
+    });
+    res.writeHead(201, {
+      'X-Reply': 'receiver', 'Set-Cookie': 'session=reply', 'Connection': 'x-response-hop',
+      'X-Response-Hop': 'remove-me',
+    }).end('accepted');
+  });
+  const observations: unknown[] = [];
+  const recorder = createRecorder({ upstream: url, port: 0, sensitiveHeaders: ['X-Private'],
+    onResponse: (metadata) => observations.push(metadata) });
+  t.after(() => recorder.stop());
+  const address = await recorder.start();
+  assert.equal(address.hostname, '127.0.0.1');
+  const response = await post(new URL('/hook?token=query-secret', address), original, {
+    ...signed, Authorization: 'Bearer super-secret-token', Cookie: 'sid=xyz',
+    'X-Private': 'custom-secret', Connection: 'x-hop', 'X-Hop': 'remove-me',
+  });
+  assert.deepEqual(seen[0], {
+    body: original, url: '/hook?token=query-secret', auth: 'Bearer super-secret-token',
+    cookie: 'sid=xyz', valid: true, hop: undefined,
+  });
+  assert.equal(response.status, 201);
+  assert.equal(response.headers['x-reply'], 'receiver');
+  assert.deepEqual(response.headers['set-cookie'], ['session=reply']);
+  assert.equal(response.headers['x-response-hop'], undefined);
+  assert.equal(response.body, 'accepted');
+  assert.equal(observations.length, 1);
+  assert.match(JSON.stringify(observations), /"status":201/);
+  assert.doesNotMatch(JSON.stringify(observations), /session=reply/);
+
+  const file = await cassetteFile(t);
+  await saveCassette(file, recorder.cassette);
+  const stored = await readFile(file, 'utf8');
+  for (const secret of ['super-secret-token', 'sid=xyz', 'session=reply', 'custom-secret', 'query-secret',
+    signed['x-webhook-signature']]) {
+    assert(!stored.includes(secret));
+  }
+  const cassette = await loadCassette(file);
+  assert.equal(cassette.events[0].path, '/hook');
+  assert.deepEqual(Buffer.from(cassette.events[0].rawBodyUtf8), original);
+  for (const name of ['authorization', 'cookie', 'x-private', 'x-webhook-signature']) {
+    assert(cassette.redact.headers.includes(name));
+    assert.equal(cassette.events[0].headers[name], '[REDACTED]');
+  }
+
+  const replayed = await runReplay(toReplayPlan(cassette, config), { baseUrl: url, ...replayRuntime });
+  assert.equal(replayed.attempts[0].status, 201);
+  assert.deepEqual(seen[1], { body: original, url: '/hook', auth: undefined, cookie: undefined, valid: true, hop: undefined });
+});
+
+test('passes through redirects and rejects unsupported or oversized traffic', async (t) => {
+  const paths: (string | undefined)[] = [];
+  const { url } = await backend(t, (req, res) => {
+    paths.push(req.url);
+    if (req.url === '/redirect') res.writeHead(302, { Location: '/destination' }).end('move');
+    else if (req.url === '/large') res.end('0123456789');
+    else res.end('ok');
+  });
+  const recorder = createRecorder({ upstream: url, port: 0, maxRequestBytes: 8, maxResponseBytes: 8 });
+  t.after(() => recorder.stop());
+  const address = await recorder.start();
+  const redirect = await post(new URL('/redirect', address), Buffer.from('{}'));
+  assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.location, '/destination');
+  assert.equal(redirect.body, 'move');
+  assert.equal((await post(address, Buffer.from('{"a":123}'))).status, 413);
+  assert.equal((await post(address, Buffer.from('{}'), { 'content-encoding': 'gzip' })).status, 415);
+  assert.equal((await post(address, Buffer.from([0xff]))).status, 400);
+  assert.equal((await post(address, Buffer.from('broken'))).status, 400);
+  assert.equal((await post(new URL('/large', address), Buffer.from('{}'))).status, 502);
+  assert.equal((await post(address, Buffer.from('{}'))).status, 200);
+  assert.deepEqual(paths, ['/redirect', '/large', '/']);
+  assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/']);
+});
+
+test('times out stalled upstream responses and recovers after a connection refusal', async (t) => {
+  const listener: RequestListener = (req, res) => {
+    if (req.url === '/stall') {
+      res.writeHead(200).write('partial');
+    } else {
+      res.end('ok');
+    }
+  };
+  const { server, url } = await backend(t, listener);
+  const recorder = createRecorder({ upstream: url, port: 0, timeoutMs: 250 });
+  t.after(() => recorder.stop());
+  const address = await recorder.start();
+  assert.equal((await post(new URL('/stall', address), Buffer.from('{}'))).status, 504);
+  assert.equal((await post(address, Buffer.from('{}'))).status, 200);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  assert.equal((await post(address, Buffer.from('{}'))).status, 502);
+  await new Promise<void>((resolve) => server.listen(Number(url.port), '127.0.0.1', resolve));
+  assert.equal((await post(address, Buffer.from('{}'))).status, 200);
+});
+
+test('rejects malformed JSON, schema versions, and unsafe entries without leaking originals', async (t) => {
+  const file = await cassetteFile(t);
+  await writeFile(file, '{broken');
+  await assert.rejects(loadCassette(file), /Cassette.*JSON/);
+  await writeFile(file, '{"version":2,"redact":{"headers":[],"jsonPointers":[]},"events":[]}');
+  await assert.rejects(loadCassette(file), /version/);
+  await writeFile(file, '{"version":1,"redact":{"headers":[],"jsonPointers":[]},"events":[{}]}');
+  await assert.rejects(loadCassette(file), /events\[0\]/);
+  const unsanitized = {
+    version: 1 as const, redact: { headers: [], jsonPointers: [] },
+    events: [{ eventId: 'event-1', method: 'POST' as const, path: '/hook',
+      headers: { Authorization: 'save-fixture-secret' }, rawBodyUtf8: '{}' }],
+  };
+  await writeFile(file, JSON.stringify(unsanitized));
+  await assert.rejects(loadCassette(file), /unredacted sensitive header/);
+  await saveCassette(file, unsanitized);
+  assert.doesNotMatch(await readFile(file, 'utf8'), /save-fixture-secret/);
+  assert.equal((await loadCassette(file)).events[0].headers.authorization, '[REDACTED]');
+});
