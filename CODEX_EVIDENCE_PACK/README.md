@@ -10,12 +10,12 @@ becomes available. Use repository-relative artifact links or PR URLs and redact 
 | --- | --- | --- |
 | 1. Understand | Done | [Stage 1 spec](../docs/01-understand.md), [Day 1 characterization](../tests/duplicate-burst.test.ts) |
 | 2. Plan | Done | [Blueprint](../docs/02-plan.md), [ADRs](../docs/adr/), [Boundary linter](../scripts/lint-boundaries.ts) |
-| 3. Build | In Progress | [Replay runner](../src/core/chaos/replay.ts), [HTTP invariant probe](../src/core/invariant/probe.ts) |
-| 4. Test | In Progress | [Day 1 characterization](../tests/duplicate-burst.test.ts), [replay modes](../tests/replay-modes.test.ts), [invariant probes](../tests/invariant-probe.test.ts) |
-| 5. Review | In Progress | PR #1 P2 follow-up, [boundary linter regression tests](../tests/lint-boundaries.test.ts) |
-| 6. Document | Pending | — |
-| 7. Ship | Pending | — |
-| 8. Automate | Pending | — |
+| 3. Build | Done | Core, CLI, and hosted sandbox merged in PRs #2–#7. |
+| 4. Test | In Progress | 80 tests passed locally across 9 test files. The live hosted smoke test is pending. |
+| 5. Review | In Progress | All five P1/P2 findings from merged PRs #1–#7 are resolved. |
+| 6. Document | Done | [Root README and quickstart](../README.md). |
+| 7. Ship | Blueprint ready | [Render Free Web Service](../render.yaml). First deploy and public URL pending. |
+| 8. Automate | CI configured | [GitHub Actions workflow](../.github/workflows/ci.yml). First hosted run pending. |
 
 ## Model & Reasoning-Effort Discipline
 
@@ -29,6 +29,21 @@ becomes available. Use repository-relative artifact links or PR URLs and redact 
 
 Record the actual model and effort when known. Use the lowest effort that supports
 the task and log any escalation and its reason.
+
+## Merged PR Summary
+
+| PR | Merge commit | Scope | Codex finding resolved |
+| --- | --- | --- | --- |
+| [#1](https://github.com/Manjunath2005R/faultreplay/pull/1) | `58915e7` | Architecture contracts, ADRs, and AST boundary linter | P2 · Detect static `createRequire` loads. |
+| [#2](https://github.com/Manjunath2005R/faultreplay/pull/2) | `b48d7c4` | Deterministic replay and business-state probes | P1 · Drain response bodies past the telemetry cap before marking attempts complete. |
+| [#3](https://github.com/Manjunath2005R/faultreplay/pull/3) | `cda5c25` | Raw-byte HMAC signing and replay integration | No P1/P2 finding recorded. |
+| [#4](https://github.com/Manjunath2005R/faultreplay/pull/4) | `f9d47de` | Loopback recorder and redacted cassette store | P1 · Preserve duplicate webhook identity across capture and signed replay. |
+| [#5](https://github.com/Manjunath2005R/faultreplay/pull/5) | `ba2cebd` | JSON contract diff and three repro formats | P1 · Fail explicitly when recorded invariants lack portable assertions. |
+| [#6](https://github.com/Manjunath2005R/faultreplay/pull/6) | `cb95c3c` | CLI adapter and npm command wiring | No P1/P2 finding recorded. |
+| [#7](https://github.com/Manjunath2005R/faultreplay/pull/7) | `f5ee1c4` | Fixed-target hosted sandbox and browser UI | P2 · Prevent cookie-less page loads from exhausting the run-session table. |
+
+**Verification at Row 14.** 7 merged PRs, 5 findings resolved (3 P1, 2 P2),
+80 tests passed across 9 test files, and 14 TypeScript source files checked by the boundary linter.
 
 ## Daily Session & PR Log
 
@@ -47,3 +62,4 @@ the task and log any escalation and its reason.
 | 11 | 2026-12-04 | 3. Build | GPT-6.2 Sol | Medium | ChatGPT Work Desktop | Merged [PR #5](https://github.com/Manjunath2005R/faultreplay/pull/5) as `ba2cebd` after the recorded clean `@codex review` on `3258b18`. Completed the [CLI adapter](../src/cli/index.ts) and npm wiring for `record`, `replay`, `diff`, `export`, `--help`, and `--version`. The [CLI tests](../tests/cli.test.ts) cover redacted capture, signed loopback replay with a failing and passing idempotency check, report sanitization, target and usage validation, and three repro artifacts. The exported Node test detects the same bug and fails explicitly when a recorded check is omitted. | On Node v24.15.0, the focused CLI run initially exited 1 with 4 passed and 3 failed while replay and export were missing, then exited 0 with 7 passed. `npm run typecheck` exited 0 with zero diagnostics. `npm run lint:boundaries` exited 0 with `Boundary check passed for 10 TypeScript file(s).` `npm test` exited 0 with 69 passed, 0 failed, and 0 skipped using the Git POSIX shell. |
 | 12 | 2026-12-04 | 3. Build | GPT-6.2 Sol | Medium | ChatGPT Work Desktop | Merged [PR #6](https://github.com/Manjunath2005R/faultreplay/pull/6) as `cb95c3c` after the recorded clean `@codex review` on `fcc4e1b`. Added the [hosted sandbox](../src/sandbox/server.ts), [fixed-target guard](../src/sandbox/ssrf.ts), [three isolated signed scenarios](../src/sandbox/scenarios.ts), and [browser UI](../src/sandbox/ui.ts) with three repro exports. [Integration tests](../tests/sandbox.test.ts) cover zero dispatch on invalid inputs, independent run state, request budgets, proxy-mode rejection, and secret-free results. | On Node v24.15.0, `node --test tests/sandbox.test.ts` initially exited 1 with `ERR_MODULE_NOT_FOUND`, then passed all 9 tests. `npm run typecheck` exited 0 with zero diagnostics. `npm run lint:boundaries` exited 0 with `Boundary check passed for 14 TypeScript file(s).` `npm test` with the Git POSIX shell exited 0 with 78 passed, 0 failed, and 0 skipped. Chrome smoke confirmed three HTTP 204s with a 1,500,000-paise failing delta and a 500,000-paise passing delta. It also confirmed the corrected signature contract panel rendered HTTP 200/401 with a passing invariant and showed the exported Node test. |
 | 13 | 2026-12-04 | 5. Review | GPT-6.2 Sol | Medium | GitHub @codex review + ChatGPT Work Desktop | Addressed [PR #7](https://github.com/Manjunath2005R/faultreplay/pull/7)'s P2 `GET /` session-table exhaustion finding. The [sandbox](../src/sandbox/server.ts) issues signed cookies independently of the bounded run-session table and reclaims expired idle entries before checking run capacity. Two [loopback regressions](../tests/sandbox.test.ts) each make 1,100 cookie-less page requests and verify a fresh visitor can run and an existing visitor's exhausted budget is preserved. | On Node v24.15.0, `npm run typecheck` exited 0 with zero diagnostics. `npm run lint:boundaries` exited 0 with `Boundary check passed for 14 TypeScript file(s).` `npm test` with the Git POSIX shell exited 0 with 80 passed, 0 failed, and 0 skipped. |
+| 14 | 2026-12-04 | 4. Verify & Ship | GPT-6.2 Sol | Medium | ChatGPT Work Desktop | Merged [PR #7](https://github.com/Manjunath2005R/faultreplay/pull/7) as `f5ee1c4` after the P2 session-exhaustion fix and a [clean `@codex review` on `92bb8a8`](https://github.com/Manjunath2005R/faultreplay/pull/7#issuecomment-7407141597). Added [Node 24 CI](../.github/workflows/ci.yml), the [Render Free Web Service Blueprint](../render.yaml), and the [root README](../README.md). | On Node v24.15.0, `npm run typecheck` exited 0 with zero diagnostics, `npm run lint:boundaries` exited 0 with `Boundary check passed for 14 TypeScript file(s).`, `npm test` exited 0 with 80 passed, 0 failed, and 0 skipped across 9 test files using the Git POSIX shell, and `npm run faultreplay -- --help` exited 0 and printed usage. The README CLI walkthrough passed, including the exported Node test. The sandbox bound to loopback by default and to `0.0.0.0` under Render-style settings, served `/health` with HTTP 200, and exited 0 when the Node `SIGTERM` event was emitted locally on Windows. The runtime-only install succeeded. A clean dev install was blocked by local npm cache permissions and registry access, so the four local checks used the existing dev dependencies. Hosted CI and Render deployment are pending. |

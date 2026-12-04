@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: faultreplay-sandbox
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    # Run the npm sandbox script's entry point directly so Node receives SIGTERM.
+    startCommand: exec node src/sandbox/server.ts
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: '0.0.0.0'
+      - key: NODE_VERSION
+        value: '24'

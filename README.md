@@ -1,0 +1,113 @@
+# FaultReplay
+
+FaultReplay deterministically reproduces webhook and event-driven API failures and verifies the resulting business state. It captures deliveries, replays them sequentially, concurrently, or on a seeded schedule, and checks an HTTP state endpoint with JSON Pointer assertions. Its signing and duplicate-delivery checks are grounded in the [OWASP Web Security Testing Guide for Inbound Webhooks](https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/). FaultReplay runs native TypeScript on Node.js 24.12+ with zero runtime dependencies and zero LLM calls.
+
+## The problem with HTTP success
+
+One signed payment webhook should credit a wallet by ₹5,000. The receiver accepts three deliveries of the same event and returns HTTP `204` each time. A buggy receiver applies all three credits, adding ₹15,000 and overcrediting the wallet by ₹10,000. FaultReplay reads `/state` before and after the deliveries, compares the delta at `/balancePaise`, and fails the invariant because it observed `1500000` paise against the expected `500000`. The fixed receiver returns the same three `204`s and passes the state check.
+
+## Architecture and isolation
+
+```text
+src/cli/      (local capture, files, commands) ----+
+                                                  +--> src/core/ --> Node built-ins
+src/sandbox/  (hosted UI, fixed receivers) --------+
+```
+
+The core owns replay, signing, invariant probes, contract diffs, and repro generation. It has no imports from either adapter. The [AST boundary linter](scripts/lint-boundaries.ts) enforces the import direction and rejects AI SDK imports.
+
+## Quickstart
+
+From the repository root with Node.js 24.12 or later in the Node 24 line:
+
+```sh
+npm ci
+npm run typecheck
+npm run lint:boundaries
+npm test
+npm run faultreplay -- --help
+```
+
+### Local sandbox
+
+```sh
+npm run sandbox
+```
+
+Open `http://127.0.0.1:<port>/` using the port printed in the terminal. Select **Duplicate Delivery Idempotency**, run the **Buggy** receiver, then rerun with **Fixed**. Compare the attempt statuses and the invariant delta. Stop the server with Ctrl+C.
+
+### CLI walkthrough
+
+Use a POSIX shell with cURL. Start a synthetic loopback receiver in one terminal and leave it running through the walkthrough:
+
+```sh
+node --input-type=module <<'NODE'
+import { createServer } from 'node:http';
+
+let balancePaise = 0;
+createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/state') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ balancePaise }));
+  }
+  if (req.method !== 'POST' || req.url !== '/payments') return res.writeHead(404).end();
+  req.resume();
+  req.on('end', () => {
+    balancePaise += 500000;
+    res.writeHead(204).end();
+  });
+}).listen(4100, '127.0.0.1');
+NODE
+```
+
+Start the recorder in a second terminal:
+
+```sh
+mkdir -p tmp/faultreplay
+npm run faultreplay -- record --target http://127.0.0.1:4100 --port 4101 --out tmp/faultreplay/cassette.json
+```
+
+After the recorder starts listening, send one synthetic delivery from a third terminal:
+
+```sh
+curl --fail --silent --show-error -H 'Content-Type: application/json' \
+  --data-binary '{"amountPaise":500000}' http://127.0.0.1:4101/payments
+```
+
+Press Ctrl+C in the recorder terminal to save the cassette. Keep the receiver running and execute the following from the third terminal. The replay checks that this single delivery increases the wallet by `500000` paise. The diff checks that the live state still has the baseline JSON shape. `MSYS2_ARG_CONV_EXCL` preserves the HTTP path and JSON Pointer when running from Git Bash on Windows.
+
+```sh
+MSYS2_ARG_CONV_EXCL='*' npm run faultreplay -- replay --cassette tmp/faultreplay/cassette.json --target http://127.0.0.1:4100 \
+  --state-path /state --state-pointer /balancePaise --state-compare delta --state-expected 500000 \
+  --report tmp/faultreplay/report.json
+printf '%s\n' '{"balancePaise":0}' > tmp/faultreplay/baseline.json
+npm run faultreplay -- diff --baseline tmp/faultreplay/baseline.json --candidate http://127.0.0.1:4100/state
+npm run faultreplay -- export --cassette tmp/faultreplay/cassette.json --report tmp/faultreplay/report.json \
+  --out-dir tmp/faultreplay/repro
+FAULTREPLAY_TARGET=http://127.0.0.1:4100 node --test tmp/faultreplay/repro/repro.test.mjs
+```
+
+## Three-format repro exporter
+
+| Artifact | Purpose |
+| --- | --- |
+| `repro.test.mjs` | Standalone Node test that embeds the sanitized cassette, schedule, and portable assertions. |
+| `repro.sh` | POSIX shell script that uses Node and cURL to replay the sanitized bytes and check the results. |
+| `repro.md` | Markdown Agent Fix Brief with the attempt evidence, expected and observed state, and rerun instructions. |
+
+Both runnable artifacts fail explicitly if a recorded invariant cannot be reproduced with portable assertions. Exports redact configured sensitive fields, omit live signatures and response bodies, and load signing keys from the environment at runtime. The brief flags payload changes introduced by redaction.
+
+## Security and SSRF guard
+
+- Replay signs the exact UTF-8 bytes sent on the wire. It supports Standard Webhooks, Stripe, and generic HMAC-SHA256 with configurable timestamp tolerance.
+- The recorder strips query strings from saved paths and redacts credential, signature, and configured sensitive headers in saved cassettes. Capture only synthetic bodies and configure JSON Pointer redaction for sensitive fields in exports.
+- The sandbox uses stateless HMAC-signed session cookies with `HttpOnly` and `SameSite=Strict`, plus `Secure` behind HTTPS. The server allocates bounded run-session state on demand and sends a Content Security Policy (CSP) on responses.
+- The SSRF guard fails closed. Only bundled scenario and target IDs can resolve to server-owned loopback receivers and probes. Arbitrary URLs, hooks, and environment overrides are rejected. Redirects are blocked and Node environment-proxy mode prevents startup.
+
+## Live sandbox demo and evidence
+
+**Hosted Render URL** · Pending first deployment.
+
+[The Render Blueprint](render.yaml) provisions one Free Web Service with Node 24, an HTTP health check at `/health`, and a listener on `0.0.0.0` using Render's `PORT`. It runs the same entry point as `npm run sandbox` directly so the Node process receives `SIGTERM`.
+
+[Implementation plan](docs/02-plan.md) · [Architecture decisions](docs/adr/) · [Codex Evidence Pack](CODEX_EVIDENCE_PACK/README.md)
