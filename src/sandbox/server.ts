@@ -1,0 +1,189 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { parseRunInput, runRequestCost, runScenario } from './scenarios.ts';
+import { requireDirectTransport } from './ssrf.ts';
+import { sandboxCsp, sandboxHtml } from './ui.ts';
+
+const MAX_BODY_BYTES = 4096;
+const MAX_ACTIVE_RUNS = 4;
+const MAX_SESSIONS = 1024;
+const SESSION_IDLE_MS = 10 * 60_000;
+const WINDOW_MS = 60_000;
+const SESSION_REQUEST_LIMIT = 30;
+const SESSION_COOKIE = 'faultreplay_session';
+
+type Session = { lastSeen: number; charges: { at: number; cost: number }[]; running: boolean };
+
+function json(response: ServerResponse, status: number, value: unknown) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
+}
+
+async function readBody(request: IncomingMessage): Promise<string | null> {
+  if (Number(request.headers['content-length']) > MAX_BODY_BYTES) return null;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) return null;
+    chunks.push(chunk);
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
+}
+
+export function createSandboxServer() {
+  requireDirectTransport();
+  const sessions = new Map<string, Session>();
+  const activeRuns = new Set<Promise<void>>();
+  let closing: Promise<void> | undefined;
+
+  function getSession(request: IncomingMessage, response: ServerResponse, now: number) {
+    for (const [id, session] of sessions) {
+      if (!session.running && now - session.lastSeen >= SESSION_IDLE_MS) sessions.delete(id);
+    }
+    const cookie = request.headers.cookie?.split(';').map((part) => part.trim())
+      .find((part) => part.startsWith(SESSION_COOKIE + '='));
+    const id = cookie?.slice(SESSION_COOKIE.length + 1);
+    const existing = id && sessions.get(id);
+    if (existing) {
+      existing.lastSeen = now;
+      return existing;
+    }
+    if (sessions.size >= MAX_SESSIONS) return undefined;
+    const newId = randomUUID();
+    const session = { lastSeen: now, charges: [], running: false };
+    sessions.set(newId, session);
+    const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    response.setHeader('set-cookie', `${SESSION_COOKIE}=${newId}; Path=/; HttpOnly; SameSite=Strict${secure}`);
+    return session;
+  }
+
+  async function handleRun(request: IncomingMessage, response: ServerResponse) {
+    const mediaType = request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (mediaType !== 'application/json' || request.headers['content-encoding'] !== undefined) {
+      response.setHeader('connection', 'close');
+      json(response, 400, { error: 'Expected an uncompressed application/json body' });
+      return;
+    }
+    let input: ReturnType<typeof parseRunInput>;
+    try {
+      const body = await readBody(request);
+      if (body === null) {
+        response.setHeader('connection', 'close');
+        json(response, 413, { error: 'Request body is too large' });
+        return;
+      }
+      let data: unknown;
+      try { data = JSON.parse(body); } catch { throw new TypeError('Malformed JSON body'); }
+      input = parseRunInput(data);
+    } catch (error) {
+      if (!response.destroyed) json(response, 400, { error: error instanceof TypeError ? error.message : 'Invalid request body' });
+      return;
+    }
+    if (closing || response.destroyed) return;
+    if (activeRuns.size >= MAX_ACTIVE_RUNS) {
+      json(response, 429, { error: 'Sandbox is at its concurrent run limit' });
+      return;
+    }
+    const now = performance.now();
+    const session = getSession(request, response, now);
+    const cost = runRequestCost(input);
+    if (!session || session.running) {
+      json(response, 429, { error: 'Session limit reached' });
+      return;
+    }
+    session.charges = session.charges.filter(({ at }) => now - at < WINDOW_MS);
+    if (session.charges.reduce((sum, charge) => sum + charge.cost, cost) > SESSION_REQUEST_LIMIT) {
+      json(response, 429, { error: 'Session request budget exceeded' });
+      return;
+    }
+    session.charges.push({ at: now, cost });
+    session.running = true;
+
+    const abort = new AbortController();
+    const cancelRun = () => abort.abort();
+    response.once('close', cancelRun);
+    const run = runScenario(input, abort.signal).then((result) => {
+      if (!response.destroyed) json(response, 200, result);
+    }, () => {
+      if (!response.destroyed) json(response, 500, { error: 'Sandbox run failed' });
+    }).finally(() => {
+      response.off('close', cancelRun);
+      session.running = false;
+      activeRuns.delete(run);
+    });
+    activeRuns.add(run);
+    await run;
+  }
+
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000, connectionsCheckingInterval: 1000 },
+    (request, response) => {
+      response.setHeader('content-security-policy', sandboxCsp);
+      response.setHeader('x-content-type-options', 'nosniff');
+      response.setHeader('referrer-policy', 'no-referrer');
+      response.setHeader('x-frame-options', 'DENY');
+      response.setHeader('cache-control', 'no-store');
+      if (closing) {
+        response.setHeader('connection', 'close');
+        json(response, 503, { error: 'Sandbox is shutting down' });
+      } else if (request.method === 'GET' && request.url === '/health') {
+        json(response, 200, { status: 'ok' });
+      } else if (request.method === 'GET' && request.url === '/') {
+        getSession(request, response, performance.now());
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(sandboxHtml);
+      } else if (request.method === 'POST' && request.url === '/api/run') {
+        void handleRun(request, response);
+      } else {
+        response.setHeader('connection', 'close');
+        json(response, 404, { error: 'Route not found' });
+      }
+    });
+  server.maxConnections = 128;
+
+  function close(): Promise<void> {
+    closing ??= (async () => {
+      const closed = new Promise<void>((resolve, reject) => server.close((error) => {
+        if (error && (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') reject(error);
+        else resolve();
+      }));
+      server.closeAllConnections();
+      await closed;
+      await Promise.allSettled(activeRuns);
+      sessions.clear();
+    })();
+    return closing;
+  }
+
+  return { server, close };
+}
+
+export async function startSandboxServer(options: { host?: string; port?: number } = {}) {
+  const host = options.host ?? process.env.HOST ?? '127.0.0.1';
+  const configuredPort = process.env.PORT;
+  const port = options.port ?? (configuredPort === undefined ? 0 : /^\d+$/.test(configuredPort) ? Number(configuredPort) : NaN);
+  if (!host || !Number.isInteger(port) || port < 0 || port > 65535) throw new TypeError('Invalid sandbox bind settings');
+  const sandbox = createSandboxServer();
+  sandbox.server.listen(port, host);
+  await once(sandbox.server, 'listening');
+  const address = sandbox.server.address();
+  if (!address || typeof address === 'string') {
+    await sandbox.close();
+    throw new Error('Sandbox did not bind a TCP address');
+  }
+  const ip = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  return { ...sandbox, url: new URL(`http://${ip}:${address.port}/`) };
+}
+
+if (import.meta.main) {
+  try {
+    const { url, close } = await startSandboxServer();
+    console.log(`FaultReplay sandbox listening on port ${url.port}`);
+    const stop = () => { void close().catch(() => { process.exitCode = 1; }); };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  } catch {
+    console.error('Unable to start FaultReplay sandbox');
+    process.exitCode = 1;
+  }
+}
