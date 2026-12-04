@@ -1,6 +1,8 @@
 import { setTimeout as sleepTimer } from 'node:timers/promises';
 import { prepareInvariant } from '../invariant/probe.ts';
 import type { InvariantCheck, InvariantResult, ProbeOptions } from '../invariant/probe.ts';
+import { createHmacSigner, providerSigningHeaders } from '../signing/hmac.ts';
+import type { SignerConfig, SignerRuntime } from '../signing/hmac.ts';
 
 export interface Cassette {
   version: 1;
@@ -16,7 +18,7 @@ export interface Cassette {
 
 export type Delivery = { eventIndex: number; sequence: number };
 
-export type ReplayPlan = { cassette: Cassette; deliveries: Delivery[] } & (
+export type ReplayPlan = { cassette: Cassette; deliveries: Delivery[]; signer?: SignerConfig } & (
   | { mode: 'sequential' }
   | { mode: 'concurrent'; concurrency: number }
   | { mode: 'scheduled'; seed: number; maxDelayMs: number; concurrency: number }
@@ -42,6 +44,11 @@ export interface ReplayOptions extends ProbeOptions {
   now?: () => number;
   sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
   invariants?: readonly InvariantCheck[];
+  resolveSecret?: SignerRuntime['resolveSecret'];
+  /** Unix clock for signatures, independent of the monotonic scheduling clock. */
+  nowSeconds?: SignerRuntime['nowSeconds'];
+  /** Reuse an explicit timestamp for every delivery to test receiver tolerance. */
+  signingTimestampSeconds?: number;
 }
 
 type ScheduledDelivery = {
@@ -118,6 +125,8 @@ async function readResponse(response: Response): Promise<string> {
 
 async function sendAttempt(
   { event, url, sequence }: ScheduledDelivery,
+  body: Buffer<ArrayBuffer>,
+  headers: Record<string, string>,
   attemptIndex: number,
   elapsed: () => number,
   timeoutMs: number,
@@ -132,8 +141,8 @@ async function sendAttempt(
   try {
     const response = await fetch(url, {
       method: event.method,
-      headers: event.headers,
-      body: Buffer.from(event.rawBodyUtf8, 'utf8'),
+      headers,
+      body,
       redirect: 'manual',
       signal,
     });
@@ -168,6 +177,10 @@ export async function runReplay(plan: ReplayPlan, options: ReplayOptions): Promi
     throw new TypeError('Replay requires an HTTP or HTTPS target without URL credentials');
   }
   const deliveries = schedule(plan, base);
+  const signer = plan.signer && createHmacSigner(plan.signer, {
+    resolveSecret: options.resolveSecret ?? (() => undefined),
+    nowSeconds: options.nowSeconds,
+  });
   const finishChecks = await Promise.all((options.invariants ?? []).map((check) => prepareInvariant(check, options)));
   const now = options.now ?? (() => performance.now());
   const sleep = options.sleep ?? ((delayMs, signal) => sleepTimer(Math.ceil(delayMs), undefined, { signal }));
@@ -185,8 +198,21 @@ export async function runReplay(plan: ReplayPlan, options: ReplayOptions): Promi
         await sleep(delayMs, options.signal);
         if (options.signal?.aborted) break;
       }
+      const body = Buffer.from(delivery.event.rawBodyUtf8, 'utf8');
+      let headers = delivery.event.headers;
+      if (signer) {
+        const signed = signer.sign(body, {
+          webhookId: delivery.event.eventId,
+          timestampSeconds: options.signingTimestampSeconds,
+        });
+        const replace = new Set([...providerSigningHeaders, ...Object.keys(signed)]);
+        headers = Object.fromEntries([
+          ...Object.entries(headers).filter(([name]) => !replace.has(name.toLowerCase())),
+          ...Object.entries(signed),
+        ]);
+      }
       const index = attemptIndex++;
-      const pending = sendAttempt(delivery, index, elapsed, timeoutMs, options.signal)
+      const pending = sendAttempt(delivery, body, headers, index, elapsed, timeoutMs, options.signal)
         .then((attempt) => { attempts[index] = attempt; })
         .finally(() => { active.delete(pending); });
       active.add(pending);
