@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.2 (2026-12-05)
+
+- Set `private: true` and remove the unused `main: index.js` package entry.
+- Document zero-build source and checksummed archive distribution, plus the test counts with and without a POSIX shell on Windows.
+- Update SHA-pinned GitHub Actions through Dependabot PRs #18 (`actions/checkout`) and #19 (`actions/setup-node`).
+
 ## v1.2.1 (2026-12-05)
 
 - Pin all GitHub Actions in CI, scheduled verification, and the CI gate template to full commit SHAs. Add weekly Dependabot updates for Actions and npm development dependencies.
