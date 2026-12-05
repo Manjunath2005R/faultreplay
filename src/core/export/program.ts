@@ -1,3 +1,5 @@
+import { HTTP_RESPONSE_LIMIT, readBoundedResponse } from '../http/response.ts';
+
 // These templates run on plain Node.js without a FaultReplay checkout. The test
 // and shell variants share the same scheduling, signing, and invariant checks.
 const fetchDelivery = `async function send(url, headers, body) {
@@ -93,8 +95,11 @@ async function readState(base, { path, pointer }, index) {
     const response = await fetch(new URL(path, base), {
       redirect: 'manual', signal: AbortSignal.timeout(data.timeoutMs),
     });
-    const body = await response.text();
-    assert(response.ok);
+    if (!response.ok) {
+      await response.body?.cancel();
+      assert.fail('Unexpected state response status');
+    }
+    const body = await readBoundedResponse(response);
     let value = JSON.parse(body);
     for (const token of pointer === '' ? [] : pointer.slice(1).split('/')) {
       const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
@@ -175,5 +180,6 @@ export function renderReproProgram(data: object, useCurl: boolean): string {
   // Parse a JSON string instead of treating JSON object keys as JS properties.
   const input = 'const data = JSON.parse(' + JSON.stringify(JSON.stringify(data)) + ');';
   const run = useCurl ? 'await reproduce();' : "test('FaultReplay business invariant', reproduce);";
-  return [...imports, '', input, '', useCurl ? curlDelivery : fetchDelivery, runtime, run, ''].join('\n');
+  const reader = `const HTTP_RESPONSE_LIMIT = ${HTTP_RESPONSE_LIMIT};\n${readBoundedResponse.toString()}`;
+  return [...imports, '', input, '', reader, useCurl ? curlDelivery : fetchDelivery, runtime, run, ''].join('\n');
 }

@@ -10,8 +10,8 @@ import { validateSandboxTarget } from '../src/sandbox/ssrf.ts';
 
 const duplicate = { scenario: 'duplicate-delivery', receiver: 'buggy' };
 
-async function start(t: TestContext) {
-  const sandbox = await startSandboxServer({ host: '127.0.0.1', port: 0 });
+async function start(t: TestContext, now?: () => number) {
+  const sandbox = await startSandboxServer({ host: '127.0.0.1', port: 0, now });
   t.after(sandbox.close);
   return {
     url: sandbox.url,
@@ -61,6 +61,23 @@ test('health and UI are served with a CSP that authorizes their inline assets by
     assert.ok(page.headers.get('content-security-policy')?.includes(`'sha256-${hash}'`));
   }
   assert.match(html, /Business Invariant Verdict/);
+});
+
+test('HEAD serves health and UI headers with no body or session cookie', async (t) => {
+  const api = await start(t);
+  for (const path of ['/', '/health']) {
+    const get = await api.get(path);
+    const head = await fetch(new URL(path, api.url), { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('set-cookie'), null);
+    assert.equal(await head.text(), '');
+    for (const name of ['content-type', 'content-length', 'content-security-policy', 'x-content-type-options',
+      'referrer-policy', 'x-frame-options', 'cache-control']) {
+      assert.ok(get.headers.has(name), name);
+      assert.equal(head.headers.get(name), get.headers.get(name), name);
+    }
+    await get.arrayBuffer();
+  }
 });
 
 test('signed duplicates all return 204 while wallet deltas distinguish buggy and fixed', async (t) => {
@@ -265,4 +282,49 @@ test('1,100 cookie-less page loads preserve an existing visitor’s exhausted re
   const rejected = await api.post(JSON.stringify(duplicate), cookie);
   assert.equal(rejected.status, 429);
   assert.deepEqual(await rejected.json(), { error: 'Session request budget exceeded' });
+});
+
+test('new run admissions reset at window expiry and preserve a later visitor budget', async (t) => {
+  let time = 0;
+  const api = await start(t, () => time);
+  const body = JSON.stringify(duplicate);
+  let oldCookie: string | undefined;
+  for (let index = 0; index < 127; index++) {
+    const run = await api.post(body);
+    assert.equal(run.status, 200);
+    oldCookie ??= run.headers.get('set-cookie')?.split(';')[0];
+    await run.arrayBuffer();
+  }
+
+  time = 1;
+  const first = await api.post(JSON.stringify({ ...duplicate, deliveries: 10 }));
+  const activeCookie = first.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(activeCookie);
+  assert.equal(first.status, 200);
+  await first.arrayBuffer();
+  for (const deliveries of [10, 4]) {
+    const run = await api.post(JSON.stringify({ ...duplicate, deliveries }), activeCookie);
+    assert.equal(run.status, 200);
+    await run.arrayBuffer();
+  }
+  const overflow = await api.post(body);
+  assert.equal(overflow.status, 429);
+  assert.deepEqual(await overflow.json(), { error: 'Session limit reached' });
+
+  time = 59_999;
+  assert.ok(oldCookie);
+  const page = await fetch(api.url, { headers: { cookie: oldCookie } });
+  assert.equal(page.status, 200);
+  await page.arrayBuffer();
+
+  time = 60_000;
+  // Every slot belonging to the earlier cohort is available even after a page visit.
+  for (let index = 0; index < 127; index++) {
+    const run = await api.post(body);
+    assert.equal(run.status, 200);
+    await run.arrayBuffer();
+  }
+  const limited = await api.post(body, activeCookie);
+  assert.equal(limited.status, 429);
+  assert.deepEqual(await limited.json(), { error: 'Session request budget exceeded' });
 });

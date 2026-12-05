@@ -57,6 +57,7 @@ test('replay replaces mixed-case signing headers and sends the exact signed byte
     'Webhook-Signature': 'v1,stale',
     'webhook-signature': 'v1,other-stale',
     'Stripe-Signature': 't=1,v1=stale',
+    'X-Hub-Signature': 'sha1=stale',
     'Content-Type': 'application/json',
   });
   const event = Object.freeze({
@@ -81,6 +82,7 @@ test('replay replaces mixed-case signing headers and sends the exact signed byte
       'webhook-id', 'webhook-signature', 'webhook-timestamp',
     ]);
     assert.equal(names.includes('stripe-signature'), false);
+    assert.equal(names.includes('x-hub-signature'), false);
     assert.equal(names.includes('content-type'), true);
   }
   assert.equal(event.headers['Webhook-Signature'], 'v1,stale');

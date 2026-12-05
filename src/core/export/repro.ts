@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { isCassettePath, toReplayPlan } from '../cassette/store.ts';
 import type { ReplayPlan, ReplayResult } from '../chaos/replay.ts';
 import type { InvariantCheck, InvariantResult, Json } from '../invariant/probe.ts';
-import { createHmacSigner, providerSigningHeaders } from '../signing/hmac.ts';
+import { createInvariantRedactor, escapePointer, REDACTED } from '../redaction.ts';
+import { createHmacSigner } from '../signing/hmac.ts';
 import type { SignerConfig } from '../signing/hmac.ts';
 import { renderReproProgram } from './program.ts';
 
@@ -12,34 +13,11 @@ export interface ReproBundle {
   agentFixBriefMarkdown: string;
 }
 
-const REDACTED = '[REDACTED]';
 const SECRET = 'FAULTREPLAY_WEBHOOK_SECRET';
 const TIMER_MAX = 0x7fff_ffff;
 
 function validPointer(pointer: string): boolean {
   return pointer === '' || (pointer.startsWith('/') && !/~(?![01])/.test(pointer));
-}
-
-function escapePointer(key: string): string {
-  return key.replaceAll('~', '~0').replaceAll('/', '~1');
-}
-
-function redactJson(value: Json, selected: (pointer: string, key: string) => boolean, root = '') {
-  let redacted = false;
-  function visit(current: Json, pointer: string, key: string): Json {
-    if (selected(pointer, key) || current === REDACTED) {
-      redacted = true;
-      return REDACTED;
-    }
-    if (Array.isArray(current)) return current.map((item, index) => visit(item, pointer + '/' + index, String(index)));
-    if (current !== null && typeof current === 'object') {
-      return Object.fromEntries(Object.entries(current).map(([name, item]) =>
-        [name, visit(item, pointer + '/' + escapePointer(name), name)]));
-    }
-    return current;
-  }
-  const sanitized = visit(value, root, '');
-  return { value: sanitized, redacted };
 }
 
 // The store has validated the JSON. Visit each source member, including
@@ -165,17 +143,7 @@ export function exportRepro(
     }];
   });
 
-  const sensitiveNames = new Set([
-    'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', ...providerSigningHeaders,
-    ...cassette.redact.headers, 'secret', 'signingsecret', 'token', 'password',
-  ]);
-  const sensitivePaths = [...pointers];
-  const redactState = (value: Json, root = '') => {
-    const sensitiveRoot = root.slice(1).split('/').some((key) =>
-      sensitiveNames.has(key.replaceAll('~1', '/').replaceAll('~0', '~').toLowerCase()));
-    return redactJson(value, (pointer, key) => sensitiveRoot || sensitiveNames.has(key.toLowerCase()) ||
-      sensitivePaths.some((path) => pointer === path || pointer.startsWith(path + '/')), root);
-  };
+  const sensitive = createInvariantRedactor(cassette.redact.headers, cassette.redact.jsonPointers);
 
   function omissionReason(check: InvariantCheck | undefined, result: InvariantResult | undefined) {
     if (!check) return 'no check supplied';
@@ -189,7 +157,7 @@ export function exportRepro(
     if (!isCassettePath(probe.path) || !validPointer(pointer) || (compare !== 'value' && compare !== 'delta')) {
       throw new TypeError('Invalid HTTP invariant in repro');
     }
-    if (redactState(expected, pointer).redacted) return 'expected state is sensitive or redacted';
+    if (sensitive(expected, pointer)) return 'expected state is sensitive or redacted';
     if (result && (!isDeepStrictEqual(expected, result.expected) ||
         (result.verdict !== 'error' && result.passed !== isDeepStrictEqual(expected, result.actual)))) {
       return 'supplied check does not match the recorded outcome';
@@ -216,8 +184,8 @@ export function exportRepro(
     return {
       index,
       verdict,
-      expected: check ? redactState(expected, check.pointer).value : REDACTED,
-      actual: check ? redactState(actual, check.pointer).value : REDACTED,
+      expected: check && !sensitive(expected, check.pointer) ? expected : REDACTED,
+      actual: check && !sensitive(actual, check.pointer) ? actual : REDACTED,
       reason: reason === 'State did not match expected value' || reason === 'State did not satisfy predicate' ?
         reason : verdict === 'error' ? 'State probe or comparison failed' : verdict === 'fail' ? 'State assertion failed' : null,
       check: check ? { path: check.path, pointer: check.pointer, compare: check.compare } : null,

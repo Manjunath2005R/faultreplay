@@ -8,16 +8,18 @@ import { sandboxCsp, sandboxHtml } from './ui.ts';
 
 const MAX_BODY_BYTES = 4096;
 const MAX_ACTIVE_RUNS = 4;
-const MAX_SESSIONS = 1024;
-const SESSION_IDLE_MS = 10 * 60_000;
+const MAX_RUN_SESSIONS = 128;
 const WINDOW_MS = 60_000;
 const SESSION_REQUEST_LIMIT = 30;
 const SESSION_COOKIE = 'faultreplay_session';
 
-type Session = { lastSeen: number; charges: { at: number; cost: number }[]; running: boolean };
+type Session = { charges: { at: number; cost: number }[]; running: boolean; expiry?: NodeJS.Timeout };
 
 function json(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
+  const body = JSON.stringify(value);
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body),
+  }).end(body);
 }
 
 async function readBody(request: IncomingMessage): Promise<string | null> {
@@ -32,10 +34,11 @@ async function readBody(request: IncomingMessage): Promise<string | null> {
   return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
 }
 
-export function createSandboxServer() {
+export function createSandboxServer({ now = () => performance.now() } = {}) {
   requireDirectTransport();
   const sessionKey = randomBytes(32);
   const sessions = new Map<string, Session>();
+  const admissions: number[] = [];
   const activeRuns = new Set<Promise<void>>();
   let closing: Promise<void> | undefined;
 
@@ -56,18 +59,21 @@ export function createSandboxServer() {
     return id;
   }
 
-  function getRunSession(id: string, now: number) {
+  function getRunSession(id: string, time: number) {
     for (const [sessionId, session] of sessions) {
-      if (!session.running && now - session.lastSeen >= SESSION_IDLE_MS) sessions.delete(sessionId);
+      const lastCharge = session.charges.at(-1);
+      if (!session.running && (!lastCharge || time - lastCharge.at >= WINDOW_MS)) {
+        clearTimeout(session.expiry);
+        sessions.delete(sessionId);
+      }
     }
     const existing = sessions.get(id);
-    if (existing) {
-      existing.lastSeen = now;
-      return existing;
-    }
-    if (sessions.size >= MAX_SESSIONS) return undefined;
-    const session = { lastSeen: now, charges: [], running: false };
+    if (existing) return existing;
+    while (admissions.length && time - admissions[0] >= WINDOW_MS) admissions.shift();
+    if (sessions.size >= MAX_RUN_SESSIONS || admissions.length >= MAX_RUN_SESSIONS) return undefined;
+    const session: Session = { charges: [], running: false };
     sessions.set(id, session);
+    admissions.push(time);
     return session;
   }
 
@@ -98,20 +104,22 @@ export function createSandboxServer() {
       json(response, 429, { error: 'Sandbox is at its concurrent run limit' });
       return;
     }
-    const now = performance.now();
-    const session = getRunSession(getSessionId(request, response), now);
+    const time = now();
+    const id = getSessionId(request, response);
+    const session = getRunSession(id, time);
     const cost = runRequestCost(input);
     if (!session || session.running) {
       json(response, 429, { error: 'Session limit reached' });
       return;
     }
-    session.charges = session.charges.filter(({ at }) => now - at < WINDOW_MS);
+    session.charges = session.charges.filter(({ at }) => time - at < WINDOW_MS);
     if (session.charges.reduce((sum, charge) => sum + charge.cost, cost) > SESSION_REQUEST_LIMIT) {
       json(response, 429, { error: 'Session request budget exceeded' });
       return;
     }
-    session.charges.push({ at: now, cost });
+    session.charges.push({ at: time, cost });
     session.running = true;
+    clearTimeout(session.expiry);
 
     const abort = new AbortController();
     const cancelRun = () => abort.abort();
@@ -123,6 +131,12 @@ export function createSandboxServer() {
     }).finally(() => {
       response.off('close', cancelRun);
       session.running = false;
+      const expire = () => {
+        const remaining = WINDOW_MS - (now() - time);
+        if (remaining <= 0) sessions.delete(id);
+        else session.expiry = setTimeout(expire, Math.ceil(remaining)).unref();
+      };
+      expire();
       activeRuns.delete(run);
     });
     activeRuns.add(run);
@@ -139,13 +153,13 @@ export function createSandboxServer() {
       if (closing) {
         response.setHeader('connection', 'close');
         json(response, 503, { error: 'Sandbox is shutting down' });
-      } else if (request.method === 'GET' && request.url === '/health') {
+      } else if ((request.method === 'GET' || request.method === 'HEAD') && request.url === '/health') {
         json(response, 200, { status: 'ok' });
-      } else if (request.method === 'GET' && request.url === '/') {
-        const session = sessions.get(getSessionId(request, response));
-        const now = performance.now();
-        if (session && (session.running || now - session.lastSeen < SESSION_IDLE_MS)) session.lastSeen = now;
-        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(sandboxHtml);
+      } else if ((request.method === 'GET' || request.method === 'HEAD') && request.url === '/') {
+        if (request.method === 'GET') getSessionId(request, response);
+        response.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(sandboxHtml),
+        }).end(sandboxHtml);
       } else if (request.method === 'POST' && request.url === '/api/run') {
         void handleRun(request, response);
       } else {
@@ -164,6 +178,7 @@ export function createSandboxServer() {
       server.closeAllConnections();
       await closed;
       await Promise.allSettled(activeRuns);
+      for (const session of sessions.values()) clearTimeout(session.expiry);
       sessions.clear();
     })();
     return closing;
@@ -172,12 +187,12 @@ export function createSandboxServer() {
   return { server, close };
 }
 
-export async function startSandboxServer(options: { host?: string; port?: number } = {}) {
+export async function startSandboxServer(options: { host?: string; port?: number; now?: () => number } = {}) {
   const host = options.host ?? process.env.HOST ?? '127.0.0.1';
   const configuredPort = process.env.PORT;
   const port = options.port ?? (configuredPort === undefined ? 0 : /^\d+$/.test(configuredPort) ? Number(configuredPort) : NaN);
   if (!host || !Number.isInteger(port) || port < 0 || port > 65535) throw new TypeError('Invalid sandbox bind settings');
-  const sandbox = createSandboxServer();
+  const sandbox = createSandboxServer(options);
   sandbox.server.listen(port, host);
   await once(sandbox.server, 'listening');
   const address = sandbox.server.address();

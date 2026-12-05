@@ -11,6 +11,8 @@ import type { TestContext } from 'node:test';
 import type { ReplayPlan, ReplayResult } from '../src/core/chaos/replay.ts';
 import { exportRepro } from '../src/core/export/repro.ts';
 import type { ReproBundle } from '../src/core/export/repro.ts';
+import { HTTP_RESPONSE_LIMIT } from '../src/core/http/response.ts';
+import { probeInvariant } from '../src/core/invariant/probe.ts';
 import type { Json, InvariantCheck } from '../src/core/invariant/probe.ts';
 import { createHmacSigner } from '../src/core/signing/hmac.ts';
 
@@ -125,6 +127,24 @@ test('repro renders three deterministic formats without sensitive data', async (
   }
 });
 
+test('direct repro exports redact sensitive invariant observations and expectations', () => {
+  const state = { pointer: '/access_token', expected: null, actual: 'dummy-bearer-token' };
+  for (const [pointer, expected, actual] of [
+    [state.pointer, state.expected, state.actual],
+    ['/account/refreshToken', 'fixture-expected-token', 'fixture-actual-token'],
+    ['', null, { account: { api_key: 'fixture-nested-token' } }],
+  ] as const) {
+    const check = { ...checks[0], compare: 'value' as const, pointer, expected };
+    const result: ReplayResult = { ...replay, invariants: [{
+      verdict: 'fail', passed: false, expected, actual, reason: 'State did not match expected value',
+    }] };
+    for (const artifact of Object.values(exportRepro(plan, result, [check]))) {
+      assert.match(artifact, /\[REDACTED\]/);
+      assert.doesNotMatch(artifact, /dummy-bearer-token|fixture-(?:expected|actual|nested)-token/);
+    }
+  }
+});
+
 test('repro rejects unsafe request metadata', async () => {
   const unsafePlan = structuredClone(plan);
   unsafePlan.cassette.events[0].path = '/events\r\nX-Injected: yes';
@@ -212,6 +232,44 @@ const walletReplay: ReplayResult = {
   invariants: [{ verdict: 'fail', passed: false, expected: 500_000, actual: 1_500_000,
     reason: 'State did not match expected value' }],
 };
+
+test('state probes and standalone Node repro cancel oversized responses before EOF', { timeout: 10_000 }, async (t) => {
+  const closed: Promise<void>[] = [];
+  const server = createServer((request, response) => {
+    if (request.method === 'POST') {
+      request.resume();
+      response.writeHead(204).end();
+      return;
+    }
+    closed.push(once(response, 'close').then(() => {
+      assert.equal(response.writableEnded, false);
+    }));
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.write(Buffer.alloc(HTTP_RESPONSE_LIMIT + 65_536, ' '));
+    // Leave the response open to distinguish cancellation from reading to EOF.
+  }).listen(0, '127.0.0.1');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = 'http://127.0.0.1:' + address.port;
+  const check: InvariantCheck = { ...checks[0], compare: 'value' };
+  const timeoutMs = 20_000;
+  const result = await probeInvariant(check, { baseUrl, timeoutMs });
+  assert.equal(result.verdict, 'error');
+  assert.equal(result.reason, 'State HTTP request failed');
+
+  const directory = await mkdtemp(join(tmpdir(), 'faultreplay-oversized-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const artifact = join(directory, 'repro.test.mjs');
+  await writeFile(artifact, exportRepro(walletPlan, walletReplay, [check], timeoutMs).nodeTest);
+  const env: NodeJS.ProcessEnv = { ...process.env, FAULTREPLAY_TARGET: baseUrl };
+  delete env.NODE_TEST_CONTEXT;
+  await assert.rejects(runFile(process.execPath, ['--test', artifact], { env, timeout: 7_000 }),
+    (error: { code: number; stdout: string }) => error.code === 1 && /State probe 1 failed/.test(error.stdout));
+  assert.equal(closed.length, 3);
+  await Promise.all(closed);
+});
 
 async function assertIncompleteRepros(t: TestContext, bundle: ReproBundle, reasons: RegExp[], state?: Json) {
   const formats = [
