@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.1 (2026-12-05)
+
+- Pin all GitHub Actions in CI, scheduled verification, and the CI gate template to full commit SHAs. Add weekly Dependabot updates for Actions and npm development dependencies.
+- Run regression and live sandbox smoke checks when a GitHub release is published, in addition to weekly and manual runs.
+- Document sandbox limits, health monitoring, Render recovery, and release checksum verification in the [operations runbook](docs/operations.md). Add the signing and receiver compatibility matrix to the [README](README.md).
+- Document the GitHub branch ruleset for `main` and tag ruleset for `v*` as release governance controls. [Release checklist](docs/operations.md#release-checklist)
+
 ## v1.2.0 (2026-12-05)
 
 - **Clean standalone repros.** The [exporter](src/core/export/program.ts) emits clean JavaScript for `readBoundedResponse` in standalone Node and cURL repros, with [regression coverage](tests/diff-and-export.test.ts).

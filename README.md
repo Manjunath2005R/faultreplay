@@ -8,6 +8,10 @@ FaultReplay deterministically reproduces webhook and event-driven API failures a
 
 Render's free tier spins down after inactivity. The first cold request may take about 30–50 seconds to respond.
 
+> **Scope & Deployment Boundary**
+>
+> The public Render sandbox runs bundled fixtures in one bounded, in-memory process. Keep customer data out of the demo. Use the local CLI (`record`, `replay`, `export`) and the drop-in CI gate for production integration and staging verification in your own environment. [Operations runbook](docs/operations.md)
+
 ## The problem with HTTP success
 
 One signed payment webhook should credit a wallet by ₹5,000. The receiver accepts three deliveries of the same event and returns HTTP `204` each time. A buggy receiver applies all three credits, adding ₹15,000 and overcrediting the wallet by ₹10,000. FaultReplay reads `/state` before and after the deliveries, compares the delta at `/balancePaise`, and fails the invariant because it observed `1500000` paise against the expected `500000`. The fixed receiver returns the same three `204`s and passes the state check.
@@ -114,6 +118,15 @@ Both runnable artifacts fail explicitly if a recorded invariant cannot be reprod
 - The recorder strips query strings from saved paths and redacts credential, signature, and configured sensitive headers in saved cassettes. Capture only synthetic bodies and configure JSON Pointer redaction for sensitive fields in exports.
 - The sandbox uses stateless HMAC-signed session cookies with `HttpOnly` and `SameSite=Strict`, plus `Secure` behind HTTPS. The server allocates bounded run-session state on demand and sends a Content Security Policy (CSP) on responses.
 - The SSRF guard fails closed. Only bundled scenario and target IDs can resolve to server-owned loopback receivers and probes. Arbitrary URLs, hooks, and environment overrides are rejected. Redirects are blocked and Node environment-proxy mode prevents startup.
+
+## Webhook Signing & Receiver Compatibility Matrix
+
+| Area | Compatibility and verification |
+| --- | --- |
+| HMAC-SHA256 | Tests verify exact raw UTF-8 bytes, body-only GitHub-style `X-Hub-Signature-256: sha256=…`, timestamped Stripe-style `t=…,v1=…`, and symmetric Standard Webhooks signatures. [Signer tests](tests/hmac-signer.test.ts) |
+| Default header redaction | Covers `authorization`, `x-api-key`, `x-gitlab-token`, and the GitHub headers `x-hub-signature` and `x-hub-signature-256`. [Recorder tests](tests/recorder-cassette.test.ts) |
+| HTTP/1.1 receivers | Node receivers are exercised end to end. Express, Fastify, Django, and Go can use the same HTTP/1.1 contract when configured to verify the raw request body. Framework-specific integrations are outside the current test suite. [Payment example](examples/payment-webhook/README.md) |
+| Outside built-in scope | Ed25519 asymmetric signing, mutual TLS (mTLS), and multi-tenant cloud SaaS storage. |
 
 ## Deployment and evidence
 
