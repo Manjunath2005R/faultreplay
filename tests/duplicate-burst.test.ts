@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { runBurst } from '../src/core/chaos/replay.ts';
 
-test('three concurrent duplicates expose a ₹10,000 wallet overcredit', { timeout: 5_000 }, async (t) => {
+test('three concurrent duplicates expose a ₹10,000 wallet overcredit', { timeout: 20_000 }, async (t) => {
   const copies = 3;
   const event = { id: 'evt_payment_5000', type: 'payment.captured', amountPaise: 500_000 };
   const body = Buffer.from(JSON.stringify(event), 'utf8');
@@ -62,16 +62,18 @@ test('three concurrent duplicates expose a ₹10,000 wallet overcredit', { timeo
     body,
     headers: { 'content-type': 'application/json' },
     copies,
+    // Every response waits for all three loopback deliveries to reach the barrier.
+    timeoutMs: 15_000,
     signal: t.signal,
   });
 
-  assert.deepEqual(receivedBodies, [body, body, body]);
   assert.equal(attempts.length, copies);
   for (const attempt of attempts) {
-    assert.equal(attempt.status, 204);
+    assert.equal(attempt.status, 204, attempt.failureReason ?? undefined);
     assert.ok(Number.isFinite(attempt.startedAtMs) && attempt.startedAtMs >= 0);
     assert.ok(Number.isFinite(attempt.durationMs) && attempt.durationMs >= 0);
   }
+  assert.deepEqual(receivedBodies, [body, body, body]);
   const latestStart = Math.max(...attempts.map((attempt) => attempt.startedAtMs));
   const earliestFinish = Math.min(...attempts.map((attempt) => attempt.startedAtMs + attempt.durationMs));
   assert.ok(latestStart <= earliestFinish, 'all three delivery attempts must overlap');

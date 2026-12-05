@@ -1,7 +1,7 @@
 export const HTTP_RESPONSE_LIMIT = 2 * 1024 * 1024;
 
 // Count bytes after fetch decompresses the body, before UTF-8 decoding.
-// The exporter embeds this function, so it only uses standard runtime APIs.
+// Keep the standalone equivalent in ../export/program.ts in sync.
 export async function readBoundedResponse(response: Response, limit = HTTP_RESPONSE_LIMIT): Promise<string> {
   if (!response.body) return '';
   const reader = response.body.getReader();

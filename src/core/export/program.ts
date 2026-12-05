@@ -1,4 +1,4 @@
-import { HTTP_RESPONSE_LIMIT, readBoundedResponse } from '../http/response.ts';
+import { HTTP_RESPONSE_LIMIT } from '../http/response.ts';
 
 // These templates run on plain Node.js without a FaultReplay checkout. The test
 // and shell variants share the same scheduling, signing, and invariant checks.
@@ -32,6 +32,33 @@ const curlDelivery = `function send(url, headers, body) {
     child.on('close', (code) => resolve(code === 0 ? Number(status) : null));
     child.stdin.end(body);
   });
+}`;
+
+// Keep the standalone reader in sync with ../http/response.ts.
+const responseReader = `const HTTP_RESPONSE_LIMIT = ${HTTP_RESPONSE_LIMIT};
+
+async function readBoundedResponse(response, limit = HTTP_RESPONSE_LIMIT) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parts = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        void reader.cancel().catch(() => {});
+        throw new Error('HTTP response exceeded the size limit');
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join('');
+  } finally {
+    reader.releaseLock();
+  }
 }`;
 
 const runtime = String.raw`
@@ -180,6 +207,5 @@ export function renderReproProgram(data: object, useCurl: boolean): string {
   // Parse a JSON string instead of treating JSON object keys as JS properties.
   const input = 'const data = JSON.parse(' + JSON.stringify(JSON.stringify(data)) + ');';
   const run = useCurl ? 'await reproduce();' : "test('FaultReplay business invariant', reproduce);";
-  const reader = `const HTTP_RESPONSE_LIMIT = ${HTTP_RESPONSE_LIMIT};\n${readBoundedResponse.toString()}`;
-  return [...imports, '', input, '', reader, useCurl ? curlDelivery : fetchDelivery, runtime, run, ''].join('\n');
+  return [...imports, '', input, '', responseReader, useCurl ? curlDelivery : fetchDelivery, runtime, run, ''].join('\n');
 }
