@@ -127,6 +127,15 @@ test('repro renders three deterministic formats without sensitive data', async (
   }
 });
 
+test('standalone repros emit a clean JavaScript response reader', () => {
+  const { nodeTest, curl } = exportRepro(plan, replay, checks);
+  const signature = 'async function readBoundedResponse(response, limit = HTTP_RESPONSE_LIMIT)';
+  for (const artifact of [nodeTest, curl]) {
+    assert.ok(artifact.includes(signature));
+    assert.doesNotMatch(artifact, /\s{4,}[,)=]/);
+  }
+});
+
 test('direct repro exports redact sensitive invariant observations and expectations', () => {
   const state = { pointer: '/access_token', expected: null, actual: 'dummy-bearer-token' };
   for (const [pointer, expected, actual] of [

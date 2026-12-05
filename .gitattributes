@@ -1,5 +1,2 @@
 .agents/skills/security-audit/** linguist-vendored
-.agents/skills/handoff/** linguist-vendored
-.agents/skills/test-driven-development/** linguist-vendored
-.agents/skills/verification-before-completion/** linguist-vendored
 skills-lock.json linguist-vendored

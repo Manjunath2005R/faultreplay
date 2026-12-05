@@ -231,10 +231,11 @@ interface BurstOptions {
   body: Buffer;
   headers: Record<string, string>;
   copies: number;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
-export async function runBurst({ url, body, headers, copies, signal }: BurstOptions) {
+export async function runBurst({ url, body, headers, copies, timeoutMs, signal }: BurstOptions) {
   if (!Number.isSafeInteger(copies) || copies <= 0) throw new RangeError('copies must be a positive integer');
   const target = new URL(url);
   const rawBodyUtf8 = body.toString('utf8');
@@ -248,7 +249,7 @@ export async function runBurst({ url, body, headers, copies, signal }: BurstOpti
     deliveries: Array.from({ length: copies }, (_, sequence) => ({ eventIndex: 0, sequence })),
     mode: 'concurrent',
     concurrency: copies,
-  }, { baseUrl: target, signal });
+  }, { baseUrl: target, timeoutMs, signal });
   return attempts.map((attempt) => ({
     ...attempt,
     startedAtMs: attempt.startTimeMs,
