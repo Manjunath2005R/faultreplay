@@ -87,6 +87,10 @@ npm run faultreplay -- export --cassette tmp/faultreplay/cassette.json --report 
 FAULTREPLAY_TARGET=http://127.0.0.1:4100 node --test tmp/faultreplay/repro/repro.test.mjs
 ```
 
+## Real-World Example & Drop-In CI Gate
+
+The signed payment example sends three concurrent copies of one `payment.captured` event. Each returns HTTP `200`, and FaultReplay checks whether the ledger applied exactly one credit. The GitHub Actions template runs the same check on pull requests and uploads repro artifacts on failure. [Payment webhook walkthrough](examples/payment-webhook/README.md) · [CI gate template](examples/ci-gate/webhook-invariants.yml)
+
 ## Three-format repro exporter
 
 | Artifact | Purpose |
