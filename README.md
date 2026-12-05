@@ -117,3 +117,5 @@ Render’s free tier spins down after inactivity. The first cold request may tak
 [The Render Blueprint](render.yaml) provisions one Free Web Service with Node 24, an HTTP health check at `/health`, and a listener on `0.0.0.0` using Render's `PORT`. It runs the same entry point as `npm run sandbox` directly so the Node process receives `SIGTERM`.
 
 [Implementation plan](docs/02-plan.md) · [Architecture decisions](docs/adr/) · [Codex Evidence Pack](CODEX_EVIDENCE_PACK/README.md)
+
+[Release notes](CHANGELOG.md) · [Security audit](docs/security-audit.md) · [MIT license](LICENSE)
