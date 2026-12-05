@@ -1,8 +1,8 @@
 {
   "name": "faultreplay",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Deterministic failure-reproduction and verification engine for webhooks and event-driven APIs",
-  "main": "index.js",
+  "private": true,
   "scripts": {
     "faultreplay": "node src/cli/index.ts",
     "sandbox": "node src/sandbox/server.ts",

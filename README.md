@@ -29,7 +29,7 @@ The [AST boundary linter](scripts/lint-boundaries.ts) keeps `src/core/` independ
 
 ## Quickstart
 
-Run from the repository root with Node.js 24+. The suite passes 95 tests across 10 test files with zero skips when a POSIX shell and cURL are available.
+Run from the repository root with Node.js 24+.
 
 ```sh
 npm ci
@@ -38,6 +38,11 @@ npm run lint:boundaries
 npm test
 npm run faultreplay -- --help
 ```
+
+**Distribution & Platform Notes**
+
+- **Distribution.** FaultReplay ships as a zero-build Node 24+ source repository and a checksummed GitHub release archive. Run it with `node src/cli/index.ts` from the repository root. npm registry publishing is disabled.
+- **Cross-Platform Test Count.** All 95 tests pass with zero skips on Ubuntu/POSIX CI and on Windows with Git Bash `sh` and `curl`. On bare Windows without a POSIX shell on `PATH`, the three exported POSIX shell script tests automatically skip (92 passed, 3 skipped).
 
 ### Local sandbox
 
