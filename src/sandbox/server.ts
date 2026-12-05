@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { parseRunInput, runRequestCost, runScenario } from './scenarios.ts';
+import { parseCompareInput, parseRunInput, runRequestCost, runScenario } from './scenarios.ts';
 import { requireDirectTransport } from './ssrf.ts';
 import { sandboxCsp, sandboxHtml } from './ui.ts';
 
@@ -34,12 +34,32 @@ async function readBody(request: IncomingMessage): Promise<string | null> {
   return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
 }
 
+function withStatusCounts(result: Awaited<ReturnType<typeof runScenario>>) {
+  const statusCounts: Record<string, number> = {};
+  for (const { status } of result.attempts) {
+    if (status !== null) statusCounts[status] = (statusCounts[status] ?? 0) + 1;
+  }
+  return { ...result, statusCounts };
+}
+
+async function runComparison(input: ReturnType<typeof parseCompareInput>, signal: AbortSignal) {
+  const [buggy, fixed] = await Promise.allSettled([
+    runScenario(input, signal), runScenario({ ...input, receiver: 'fixed' }, signal),
+  ]);
+  // Keep both receiver slots reserved until both fixtures finish cleanup.
+  if (buggy.status === 'rejected') throw buggy.reason;
+  if (fixed.status === 'rejected') throw fixed.reason;
+  const { repro: _repro, ...fixedResult } = withStatusCounts(fixed.value);
+  return { buggy: withStatusCounts(buggy.value), fixed: fixedResult };
+}
+
 export function createSandboxServer({ now = () => performance.now() } = {}) {
   requireDirectTransport();
   const sessionKey = randomBytes(32);
   const sessions = new Map<string, Session>();
   const admissions: number[] = [];
   const activeRuns = new Set<Promise<void>>();
+  let activeReceivers = 0;
   let closing: Promise<void> | undefined;
 
   function signSessionId(id: string) {
@@ -77,7 +97,7 @@ export function createSandboxServer({ now = () => performance.now() } = {}) {
     return session;
   }
 
-  async function handleRun(request: IncomingMessage, response: ServerResponse) {
+  async function handleRun(request: IncomingMessage, response: ServerResponse, compare: boolean) {
     const mediaType = request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (mediaType !== 'application/json' || request.headers['content-encoding'] !== undefined) {
       response.setHeader('connection', 'close');
@@ -94,20 +114,21 @@ export function createSandboxServer({ now = () => performance.now() } = {}) {
       }
       let data: unknown;
       try { data = JSON.parse(body); } catch { throw new TypeError('Malformed JSON body'); }
-      input = parseRunInput(data);
+      input = compare ? parseCompareInput(data) : parseRunInput(data);
     } catch (error) {
       if (!response.destroyed) json(response, 400, { error: error instanceof TypeError ? error.message : 'Invalid request body' });
       return;
     }
     if (closing || response.destroyed) return;
-    if (activeRuns.size >= MAX_ACTIVE_RUNS) {
+    const receiverCount = compare ? 2 : 1;
+    if (activeReceivers + receiverCount > MAX_ACTIVE_RUNS) {
       json(response, 429, { error: 'Sandbox is at its concurrent run limit' });
       return;
     }
     const time = now();
     const id = getSessionId(request, response);
     const session = getRunSession(id, time);
-    const cost = runRequestCost(input);
+    const cost = receiverCount * runRequestCost(input);
     if (!session || session.running) {
       json(response, 429, { error: 'Session limit reached' });
       return;
@@ -119,12 +140,14 @@ export function createSandboxServer({ now = () => performance.now() } = {}) {
     }
     session.charges.push({ at: time, cost });
     session.running = true;
+    activeReceivers += receiverCount;
     clearTimeout(session.expiry);
 
     const abort = new AbortController();
     const cancelRun = () => abort.abort();
     response.once('close', cancelRun);
-    const run = runScenario(input, abort.signal).then((result) => {
+    const execute = compare ? runComparison : runScenario;
+    const run = execute(input, abort.signal).then((result) => {
       if (!response.destroyed) json(response, 200, result);
     }, () => {
       if (!response.destroyed) json(response, 500, { error: 'Sandbox run failed' });
@@ -137,6 +160,7 @@ export function createSandboxServer({ now = () => performance.now() } = {}) {
         else session.expiry = setTimeout(expire, Math.ceil(remaining)).unref();
       };
       expire();
+      activeReceivers -= receiverCount;
       activeRuns.delete(run);
     });
     activeRuns.add(run);
@@ -160,8 +184,8 @@ export function createSandboxServer({ now = () => performance.now() } = {}) {
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(sandboxHtml),
         }).end(sandboxHtml);
-      } else if (request.method === 'POST' && request.url === '/api/run') {
-        void handleRun(request, response);
+      } else if (request.method === 'POST' && (request.url === '/api/run' || request.url === '/api/compare')) {
+        void handleRun(request, response, request.url === '/api/compare');
       } else {
         response.setHeader('connection', 'close');
         json(response, 404, { error: 'Route not found' });

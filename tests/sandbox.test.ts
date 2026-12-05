@@ -16,7 +16,7 @@ async function start(t: TestContext, now?: () => number) {
   return {
     url: sandbox.url,
     get: (path: string) => fetch(new URL(path, sandbox.url)),
-    post: (body: string, cookie?: string) => fetch(new URL('/api/run', sandbox.url), {
+    post: (body: string, cookie?: string, path = '/api/run') => fetch(new URL(path, sandbox.url), {
       method: 'POST', headers: { 'content-type': 'application/json', ...(cookie && { cookie }) }, body,
     }),
   };
@@ -55,12 +55,23 @@ test('health and UI are served with a CSP that authorizes their inline assets by
   assert.deepEqual(await health.json(), { status: 'ok' });
   const html = await page.text();
   for (const tag of ['style', 'script']) {
-    const source = html.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1];
+    const matches = [...html.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))];
+    assert.equal(matches.length, 1, tag);
+    const source = matches[0][1];
     assert.ok(source);
     const hash = createHash('sha256').update(source).digest('base64');
-    assert.ok(page.headers.get('content-security-policy')?.includes(`'sha256-${hash}'`));
+    assert.ok(page.headers.get('content-security-policy')?.split('; ').includes(`${tag}-src 'sha256-${hash}'`));
   }
+  assert.doesNotMatch(html, /\son[a-z]+=|\binnerHTML\b|<(?:script|link)\s+[^>]*(?:src|href)=/i);
+  assert.match(html, /Compare Buggy vs\. Fixed/);
   assert.match(html, /Business Invariant Verdict/);
+  for (const [artifact, filename] of [
+    ['nodeTest', 'faultreplay-repro.test.mjs'], ['curl', 'faultreplay-repro.sh'],
+    ['agentFixBriefMarkdown', 'faultreplay-fix-brief.md'],
+  ]) {
+    assert.ok(html.includes(`data-copy="${artifact}"`));
+    assert.ok(html.includes(`data-download="${artifact}" data-filename="${filename}"`));
+  }
 });
 
 test('HEAD serves health and UI headers with no body or session cookie', async (t) => {
@@ -104,6 +115,10 @@ test('signed duplicates all return 204 while wallet deltas distinguish buggy and
     const body = await response.text();
     bodies.push(body);
     const result = JSON.parse(body);
+    assert.equal(result.receiver, receiver);
+    assert.equal(result.mode, 'concurrent');
+    assert.equal(result.contractDiff, null);
+    assert.equal(Object.hasOwn(result, 'statusCounts'), false);
     assert.deepEqual(result.attempts.map(({ status }: { status: number }) => status), [204, 204, 204]);
     assert.equal(result.invariants[0].verdict, verdict);
     assert.equal(result.invariants[0].actual, actual);
@@ -116,6 +131,79 @@ test('signed duplicates all return 204 while wallet deltas distinguish buggy and
   assert.ok(signatures.size >= 2, 'each run signs with an independent key');
   for (const origin of origins) assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   for (const body of bodies) for (const signature of signatures) assert.ok(!body.includes(signature));
+});
+
+test('compare reports delivery counts, business verdicts and buggy exports for every fixture', async (t) => {
+  const api = await start(t);
+  for (const [input, mode, expected, buggyActual, buggyStatuses, fixedStatuses] of [
+    [{ scenario: 'duplicate-delivery' }, 'concurrent', 500_000, 1_500_000, { 204: 3 }, { 204: 3 }],
+    [{ scenario: 'out-of-order' }, 'scheduled', 'shipped', 'pending', { 204: 2 }, { 204: 2 }],
+    [{ scenario: 'signature-timestamp', deliveryMode: 'concurrent' }, 'concurrent', 1, 2, { 200: 2 }, { 200: 1, 401: 1 }],
+  ] as const) {
+    const response = await api.post(JSON.stringify(input), undefined, '/api/compare');
+    assert.equal(response.status, 200, input.scenario);
+    const body = await response.text();
+    const { buggy, fixed } = JSON.parse(body);
+    for (const [result, receiver, counts, verdict, actual] of [
+      [buggy, 'buggy', buggyStatuses, 'fail', buggyActual],
+      [fixed, 'fixed', fixedStatuses, 'pass', expected],
+    ]) {
+      assert.equal(result.scenario, input.scenario);
+      assert.equal(result.receiver, receiver);
+      assert.equal(result.mode, mode);
+      assert.deepEqual(result.statusCounts, counts);
+      assert.equal(result.invariants[0].verdict, verdict);
+      assert.equal(result.invariants[0].expected, expected);
+      assert.equal(result.invariants[0].actual, actual);
+    }
+    assert.deepEqual(buggy.attempts.map(({ eventId }: { eventId: string }) => eventId),
+      fixed.attempts.map(({ eventId }: { eventId: string }) => eventId));
+    assert.equal(buggy.contractDiff?.verdict ?? null, input.scenario === 'signature-timestamp' ? 'fail' : null);
+    assert.equal(fixed.contractDiff?.verdict ?? null, input.scenario === 'signature-timestamp' ? 'pass' : null);
+    assert.match(buggy.repro.nodeTest, /FaultReplay business invariant/);
+    assert.match(buggy.repro.curl, /--data-binary/);
+    assert.match(buggy.repro.agentFixBriefMarkdown, /Scenario and observed outcome/);
+    assert.equal(Object.hasOwn(fixed, 'repro'), false);
+    assert.doesNotMatch(body, /whsec_[A-Za-z0-9+/]{40,}|127\.0\.0\.1|SANDBOX_SIGNING_KEY/);
+  }
+});
+
+test('compare shares request validation and charges both receivers atomically against the run budget', async (t) => {
+  const api = await start(t);
+  const page = await api.get('/');
+  const cookie = page.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(cookie);
+  await page.arrayBuffer();
+  const input = { scenario: duplicate.scenario };
+  const compare = (body: string) => api.post(body, cookie, '/api/compare');
+  for (const fields of [{ targetUrl: 'https://example.invalid/' }, { targetId: 'payment' }, { receiver: 'buggy' },
+    { mode: 'concurrent' }, { deliveryMode: null }, { scenario: 'out-of-order', deliveryMode: 'sequential' }]) {
+    const refused = await compare(JSON.stringify({ ...input, ...fields }));
+    assert.equal(refused.status, 400);
+    assert.equal(typeof (await refused.json()).error, 'string');
+  }
+  const oversized = await compare(' '.repeat(4097));
+  assert.equal(oversized.status, 413);
+  await oversized.arrayBuffer();
+  const run = await api.post(JSON.stringify({ ...duplicate, deliveries: 2 }), cookie);
+  assert.equal(run.status, 200);
+  await run.arrayBuffer();
+  for (let index = 0; index < 2; index++) {
+    const response = await compare(JSON.stringify(input));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('set-cookie'), null);
+    await response.arrayBuffer();
+  }
+  // 24/30 is spent. The rejected pair must leave enough for a single run (5).
+  const rejected = await compare(JSON.stringify(input));
+  assert.equal(rejected.status, 429);
+  assert.deepEqual(await rejected.json(), { error: 'Session request budget exceeded' });
+  const single = await api.post(JSON.stringify(duplicate), cookie);
+  assert.equal(single.status, 200);
+  await single.arrayBuffer();
+  const exhausted = await api.post(JSON.stringify(duplicate), cookie);
+  assert.equal(exhausted.status, 429);
+  assert.deepEqual(await exhausted.json(), { error: 'Session request budget exceeded' });
 });
 
 test('seeded out-of-order delivery keeps the new status only on the fixed receiver', async (t) => {
@@ -190,18 +278,21 @@ test('invalid JSON, overrides, and over-budget requests never create a replay or
 test('overlapping runs enforce the global cap and isolate exact state by run', async (t) => {
   const api = await start(t);
   const ready = Promise.withResolvers<void>();
+  const full = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const fetchRequest = globalThis.fetch;
   let waiting = 0;
+  let holdFourth = false;
   t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
     const [url] = args;
-    if (url instanceof URL && url.pathname === '/state' && waiting < 4) {
-      if (++waiting === 4) ready.resolve();
+    if (url instanceof URL && url.pathname === '/state' && waiting < (holdFourth ? 4 : 3)) {
+      if (++waiting === 3) ready.resolve();
+      if (waiting === 4) full.resolve();
       await release.promise;
     }
     return fetchRequest(...args);
   });
-  const runs = Promise.all(Array.from({ length: 4 }, async (_, index) => {
+  const run = async (index: number) => {
     const buggy = index % 2 === 0;
     const response = await api.post(JSON.stringify({ ...duplicate, receiver: buggy ? 'buggy' : 'fixed',
       mode: 'scheduled', seed: 42, deliveries: 10 }));
@@ -210,15 +301,22 @@ test('overlapping runs enforce the global cap and isolate exact state by run', a
     assert.equal(result.attempts.length, 10);
     assert.equal(result.invariants[0].verdict, buggy ? 'fail' : 'pass');
     assert.equal(result.invariants[0].actual, buggy ? 5_000_000 : 500_000);
-  }));
+  };
+  const runs = [run(0), run(1), run(2)];
   try {
-    await Promise.race([ready.promise, runs.then(() => assert.fail('Runs settled before the probes overlapped'))]);
+    await Promise.race([ready.promise, Promise.race(runs).then(() => assert.fail('A run settled before probes overlapped'))]);
+    const comparison = await api.post(JSON.stringify({ scenario: duplicate.scenario }), undefined, '/api/compare');
+    assert.equal(comparison.status, 429);
+    assert.deepEqual(await comparison.json(), { error: 'Sandbox is at its concurrent run limit' });
+    holdFourth = true;
+    runs.push(run(3));
+    await Promise.race([full.promise, Promise.race(runs).then(() => assert.fail('A run settled before the cap was reached'))]);
     const rejected = await api.post(JSON.stringify(duplicate));
     assert.equal(rejected.status, 429);
     await rejected.text();
   } finally {
     release.resolve();
-    await runs;
+    await Promise.all(runs);
   }
 });
 
