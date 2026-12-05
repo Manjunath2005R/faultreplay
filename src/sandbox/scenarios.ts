@@ -42,12 +42,15 @@ function boundedInteger(value: unknown, min: number, max: number, field: string)
   return value;
 }
 
-export function parseRunInput(value: unknown): RunInput {
+function readFields(value: unknown, fields: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Expected a JSON object');
-  const fields = ['scenario', 'targetId', 'receiver', 'mode', 'seed', 'concurrency', 'deliveries'];
   if (Object.keys(value).some((field) => !fields.includes(field))) throw new TypeError('Unknown run field');
+  return value as Record<string, unknown>;
+}
 
-  const { scenario, targetId, receiver, mode, seed = 42, concurrency, deliveries } = value as Record<string, unknown>;
+export function parseRunInput(value: unknown): RunInput {
+  const { scenario, targetId, receiver, mode, seed = 42, concurrency, deliveries } = readFields(value,
+    ['scenario', 'targetId', 'receiver', 'mode', 'seed', 'concurrency', 'deliveries']);
   if (typeof scenario !== 'string' || !Object.hasOwn(scenarios, scenario)) throw new TypeError('Unknown scenario');
   const id = scenario as ScenarioId;
   const fixture = scenarios[id];
@@ -70,6 +73,11 @@ export function parseRunInput(value: unknown): RunInput {
     deliveries: boundedInteger(deliveries === undefined ? (duplicate ? 3 : 2) : deliveries,
       2, duplicate ? 10 : 2, 'deliveries'),
   };
+}
+
+export function parseCompareInput(value: unknown): RunInput {
+  const { scenario, deliveryMode } = readFields(value, ['scenario', 'deliveryMode']);
+  return parseRunInput({ scenario, mode: deliveryMode, receiver: 'buggy' });
 }
 
 export function runRequestCost(input: RunInput): number {
