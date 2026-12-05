@@ -1,6 +1,12 @@
 # FaultReplay
 
-FaultReplay deterministically reproduces webhook and event-driven API failures and verifies the resulting business state. It captures deliveries, replays them sequentially, concurrently, or on a seeded schedule, and checks an HTTP state endpoint with JSON Pointer assertions. Its signing and duplicate-delivery checks are grounded in the [OWASP Web Security Testing Guide for Inbound Webhooks](https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/). FaultReplay runs native TypeScript on Node.js 24.12+ with zero runtime dependencies and zero LLM calls.
+FaultReplay deterministically reproduces webhook and event-driven API failures and verifies the resulting business state.
+
+[Open the live FaultReplay sandbox](https://faultreplay.onrender.com) · [Health endpoint](https://faultreplay.onrender.com/health)
+
+![FaultReplay live sandbox comparing Buggy vs. Fixed webhook receivers](docs/assets/sandbox-compare.png)
+
+Render's free tier spins down after inactivity. The first cold request may take about 30–50 seconds to respond.
 
 ## The problem with HTTP success
 
@@ -8,17 +14,18 @@ One signed payment webhook should credit a wallet by ₹5,000. The receiver acce
 
 ## Architecture and isolation
 
-```text
-src/cli/      (local capture, files, commands) ----+
-                                                  +--> src/core/ --> Node built-ins
-src/sandbox/  (hosted UI, fixed receivers) --------+
+```mermaid
+flowchart LR
+    Traffic["Webhook Traffic / Cassette"] --> Replay["Deterministic Chaos Replay + Raw-Byte HMAC Re-Sign"]
+    Replay --> Probe["JSON Pointer Business Invariant Probe"]
+    Probe --> Output["Contract Diff + 3 Standalone Repro Exports (Node Test, cURL, Agent Fix Brief)"]
 ```
 
-The core owns replay, signing, invariant probes, contract diffs, and repro generation. It has no imports from either adapter. The [AST boundary linter](scripts/lint-boundaries.ts) enforces the import direction and rejects AI SDK imports.
+The [AST boundary linter](scripts/lint-boundaries.ts) keeps `src/core/` independent of the CLI and sandbox adapters and rejects AI SDK imports. FaultReplay uses Node.js 24+ with zero runtime dependencies and zero runtime LLM calls.
 
 ## Quickstart
 
-From the repository root with Node.js 24.12 or later in the Node 24 line:
+Run from the repository root with Node.js 24+. The suite passes 95 tests across 10 test files with zero skips when a POSIX shell and cURL are available.
 
 ```sh
 npm ci
@@ -103,16 +110,12 @@ Both runnable artifacts fail explicitly if a recorded invariant cannot be reprod
 
 ## Security and SSRF guard
 
-- Replay signs the exact UTF-8 bytes sent on the wire. It supports Standard Webhooks, Stripe, and generic HMAC-SHA256 with configurable timestamp tolerance.
+- Replay signs the exact UTF-8 bytes sent on the wire. It supports Standard Webhooks, Stripe, and generic HMAC-SHA256 with configurable timestamp tolerance. See the [OWASP guide to inbound webhooks](https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/).
 - The recorder strips query strings from saved paths and redacts credential, signature, and configured sensitive headers in saved cassettes. Capture only synthetic bodies and configure JSON Pointer redaction for sensitive fields in exports.
 - The sandbox uses stateless HMAC-signed session cookies with `HttpOnly` and `SameSite=Strict`, plus `Secure` behind HTTPS. The server allocates bounded run-session state on demand and sends a Content Security Policy (CSP) on responses.
 - The SSRF guard fails closed. Only bundled scenario and target IDs can resolve to server-owned loopback receivers and probes. Arbitrary URLs, hooks, and environment overrides are rejected. Redirects are blocked and Node environment-proxy mode prevents startup.
 
-## Live sandbox demo and evidence
-
-[Open the live FaultReplay sandbox](https://faultreplay.onrender.com) · [Health endpoint](https://faultreplay.onrender.com/health)
-
-Render’s free tier spins down after inactivity. The first cold request may take about 30–50 seconds to respond.
+## Deployment and evidence
 
 [The Render Blueprint](render.yaml) provisions one Free Web Service with Node 24, an HTTP health check at `/health`, and a listener on `0.0.0.0` using Render's `PORT`. It runs the same entry point as `npm run sandbox` directly so the Node process receives `SIGTERM`.
 
