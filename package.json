@@ -1,6 +1,6 @@
 {
   "name": "faultreplay",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Deterministic failure-reproduction and verification engine for webhooks and event-driven APIs",
   "main": "index.js",
   "scripts": {
