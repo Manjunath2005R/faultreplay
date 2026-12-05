@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0 (2026-12-05)
+
+- **Clean standalone repros.** The [exporter](src/core/export/program.ts) emits clean JavaScript for `readBoundedResponse` in standalone Node and cURL repros, with [regression coverage](tests/diff-and-export.test.ts).
+- **Stable burst regression.** The [duplicate-burst test](tests/duplicate-burst.test.ts) gives the receiver barrier enough time under load. PR #15 verified 10 consecutive targeted passes and three full 95-test passes.
+- **Runtime and skills.** [Package metadata](package.json) declares Node `>=24.0.0`. Removed the unused `handoff`, `test-driven-development`, and `verification-before-completion` skills, retaining `security-audit` and the repo-local `faultreplay-pr-gate`.
+- **Release visuals and evidence.** The [README](README.md) includes a [live Compare screenshot](docs/assets/sandbox-compare.png) and Mermaid architecture diagram. The [Codex Evidence Pack](CODEX_EVIDENCE_PACK/README.md) opens with an executive Model Discipline summary.
+
 ## v1.1.0 (2026-12-05)
 
 - **Security and HTTP compatibility.** The [read-only security audit](docs/security-audit.md) by GPT-6.2 Astra (High) led to five fixes covering sandbox session admission, cassette header redaction, recorder capture limits, repro invariant redaction, and bounded HTTP response reads. RFC-compliant `HEAD /` and `HEAD /health` return the corresponding GET headers without a body or session allocation.
