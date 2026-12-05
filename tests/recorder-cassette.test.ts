@@ -9,6 +9,7 @@ import type { TestContext } from 'node:test';
 import { createRecorder } from '../src/core/recorder/proxy.ts';
 import { loadCassette, saveCassette, toReplayPlan } from '../src/core/cassette/store.ts';
 import { runReplay } from '../src/core/chaos/replay.ts';
+import { exportRepro } from '../src/core/export/repro.ts';
 import { createHmacSigner } from '../src/core/signing/hmac.ts';
 import type { SignerConfig } from '../src/core/signing/hmac.ts';
 
@@ -179,6 +180,107 @@ test('preserves duplicate webhook identity through cassette capture and signed r
   assert.deepEqual(verifiedIds, expectedIds);
   assert.deepEqual([...appliedIds], ['event-1', 'event-2', 'event-3']);
   assert.equal(balance, 300);
+});
+
+test('redacts GitLab tokens and legacy GitHub signatures through capture, storage, replay and export', async (t) => {
+  const credentials = { 'x-gitlab-token': 'fixture-gitlab-value', 'x-hub-signature': 'sha1=fixture-github-value' };
+  const seen: unknown[] = [];
+  const { url } = await backend(t, (req, res) => {
+    seen.push(Object.fromEntries(Object.keys(credentials).map((name) => [name, req.headers[name]])));
+    req.resume();
+    req.on('end', () => res.writeHead(204).end());
+  });
+  const recorder = createRecorder({ upstream: url });
+  t.after(recorder.stop);
+  assert.equal((await post(await recorder.start(), Buffer.from('{}'), credentials)).status, 204);
+  assert.deepEqual(seen[0], credentials);
+  const captured = recorder.cassette;
+  assert.deepEqual(captured.redact.headers, Object.keys(credentials));
+  for (const name of Object.keys(credentials)) assert.equal(captured.events[0].headers[name], '[REDACTED]');
+
+  const file = await cassetteFile(t);
+  await saveCassette(file, captured);
+  const persisted = await readFile(file, 'utf8');
+  const replayPlan = toReplayPlan(await loadCassette(file));
+  const replay = await runReplay(replayPlan, { baseUrl: url });
+  assert.equal(replay.attempts[0].status, 204);
+  assert.deepEqual(seen[1], { 'x-gitlab-token': undefined, 'x-hub-signature': undefined });
+
+  // v1 cassettes created before these defaults can still be loaded safely.
+  const legacy = structuredClone(captured);
+  legacy.redact.headers = [];
+  Object.assign(legacy.events[0].headers, credentials);
+  await writeFile(file, JSON.stringify(legacy));
+  assert.deepEqual(await loadCassette(file), captured);
+  const artifacts = exportRepro({ ...replayPlan, cassette: legacy }, replay);
+  for (const secret of Object.values(credentials)) {
+    assert.ok(!persisted.includes(secret));
+    for (const artifact of Object.values(artifacts)) assert.ok(!artifact.includes(secret));
+  }
+});
+
+for (const [limits, error] of [
+  [{ maxCapturedBytes: 800 }, 'Recorder capture byte limit reached'],
+  [{ maxRecordedEvents: 1 }, 'Recorder event limit reached'],
+] as const) {
+  test(error + ' preserves captured events and rejects before forwarding', async (t) => {
+    const requests: (string | undefined)[] = [];
+    const { url } = await backend(t, (req, res) => {
+      requests.push(req.url);
+      req.resume();
+      req.on('end', () => res.writeHead(204).end());
+    });
+    const recorder = createRecorder({ upstream: url, ...limits });
+    t.after(recorder.stop);
+    const proxy = await recorder.start();
+    const body = Buffer.from(JSON.stringify('a'.repeat(450)));
+    assert.equal((await post(new URL('/first', proxy), body)).status, 204);
+    const rejected = await post(new URL('/second', proxy), body);
+    assert.equal(rejected.status, 507);
+    assert.deepEqual(JSON.parse(rejected.body), { error });
+    assert.deepEqual(requests, ['/first']);
+    assert.deepEqual(recorder.cassette.events.map((event) => event.rawBodyUtf8), [body.toString()]);
+  });
+}
+
+test('concurrency and pending capture reservations preserve prior events', { timeout: 10_000 }, async (t) => {
+  for (const [limits, status, error] of [
+    [{ maxInFlightRequests: 1 }, 429, 'Recorder concurrent request limit reached'],
+    [{ maxRecordedEvents: 2 }, 507, 'Recorder event limit reached'],
+    [{ maxCapturedBytes: 1_350 }, 507, 'Recorder capture byte limit reached'],
+  ] as const) {
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const requests: (string | undefined)[] = [];
+    const { url } = await backend(t, async (req, res) => {
+      requests.push(req.url);
+      req.resume();
+      if (req.url === '/pending') {
+        ready.resolve();
+        await release.promise;
+      }
+      res.writeHead(req.url === '/pending' ? 302 : 204).end();
+    });
+    const recorder = createRecorder({ upstream: url, ...limits });
+    t.after(recorder.stop);
+    const proxy = await recorder.start();
+    const body = Buffer.from(JSON.stringify('b'.repeat(450)));
+    assert.equal((await post(new URL('/first', proxy), body)).status, 204);
+    const pending = post(new URL('/pending', proxy), body);
+    try {
+      await Promise.race([ready.promise, pending.then(() => assert.fail('Request did not reach receiver'))]);
+      const rejected = await post(new URL('/blocked', proxy), body);
+      assert.equal(rejected.status, status);
+      assert.deepEqual(JSON.parse(rejected.body), { error });
+      assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/first']);
+    } finally {
+      release.resolve();
+      assert.equal((await pending).status, 302);
+    }
+    assert.equal((await post(new URL('/retry', proxy), body)).status, 204);
+    assert.deepEqual(requests, ['/first', '/pending', '/retry']);
+    assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/first', '/retry']);
+  }
 });
 
 test('passes through redirects and rejects unsupported or oversized traffic', async (t) => {

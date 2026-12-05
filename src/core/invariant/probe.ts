@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { readBoundedResponse } from '../http/response.ts';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -68,7 +69,7 @@ async function readState(check: InvariantCheck, options: ProbeOptions): Promise<
       await response.body?.cancel();
       return { reason: `State endpoint returned HTTP ${response.status}` };
     }
-    body = await response.text();
+    body = await readBoundedResponse(response);
   } catch {
     if (signal.aborted) {
       return { reason: signal.reason === timeout.reason ? 'State request timed out' : 'State request aborted' };

@@ -3,22 +3,18 @@ import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { basename, dirname, join } from 'node:path';
 import type { Cassette, ReplayPlan } from '../chaos/replay.ts';
-import { providerSigningHeaders } from '../signing/hmac.ts';
+import { additionalWebhookHeaders, defaultSensitiveHeaders, REDACTED } from '../redaction.ts';
 import type { SignerConfig } from '../signing/hmac.ts';
 
 export type { Cassette } from '../chaos/replay.ts';
 
-const REDACTED = '[REDACTED]';
-const sensitiveDefaults = [
-  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', ...providerSigningHeaders,
-];
 const replayFramingHeaders = new Set([
   'host', 'content-length', 'connection', 'keep-alive', 'proxy-connection', 'te', 'trailer',
   'transfer-encoding', 'upgrade', 'expect',
 ]);
 
 export function redactHeaders(headers: Record<string, string>, sensitiveHeaders: readonly string[]) {
-  const sensitive = new Set([...sensitiveDefaults, ...sensitiveHeaders.map((name) => name.toLowerCase())]);
+  const sensitive = new Set([...defaultSensitiveHeaders, ...sensitiveHeaders.map((name) => name.toLowerCase())]);
   const redacted: string[] = [];
   const sanitized = Object.fromEntries(Object.entries(headers).map(([name, value]) => {
     const lowerName = name.toLowerCase();
@@ -114,7 +110,9 @@ function validateCassette(value: unknown, sanitize: boolean): Cassette {
     const headers = Object.fromEntries(headerEntries);
     const result = redactHeaders(headers, [...sensitive]);
     for (const name of result.redacted) {
-      if (!sanitize && (headers[name] !== REDACTED || !sensitive.has(name))) {
+      // Older v1 files could carry these newly defaulted headers. Scrub them on load.
+      if (!sanitize && !additionalWebhookHeaders.includes(name) &&
+          (headers[name] !== REDACTED || !sensitive.has(name))) {
         invalid(field + '.headers (unredacted sensitive header or missing redaction entry)');
       }
       sensitive.add(name);

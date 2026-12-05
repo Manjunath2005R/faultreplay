@@ -1,5 +1,6 @@
 import { createServer, request, validateHeaderName } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { finished } from 'node:stream/promises';
 import { decodeJsonBody, isCassettePath, redactHeaders } from '../cassette/store.ts';
 import type { Cassette } from '../cassette/store.ts';
 
@@ -17,10 +18,19 @@ export interface RecorderOptions {
   port?: number;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
+  maxCapturedBytes?: number;
+  maxRecordedEvents?: number;
+  maxInFlightRequests?: number;
   timeoutMs?: number;
   sensitiveHeaders?: readonly string[];
   onResponse?: (response: RecorderResponse) => void;
 }
+
+export const recorderCaptureDefaults = {
+  maxCapturedBytes: 10 * 1024 * 1024,
+  maxRecordedEvents: 200,
+  maxInFlightRequests: 16,
+};
 
 const hopByHopHeaders = [
   'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization',
@@ -69,6 +79,11 @@ function rejectRequest(response: ServerResponse, status: number, reason: string)
   response.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' }).end(reason);
 }
 
+function rejectCapacity(response: ServerResponse, status: number, error: string): void {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', connection: 'close' })
+    .end(JSON.stringify({ error }));
+}
+
 export function createRecorder(options: RecorderOptions) {
   const upstream = new URL(options.upstream);
   if (upstream.protocol !== 'http:' || upstream.username || upstream.password ||
@@ -79,12 +94,19 @@ export function createRecorder(options: RecorderOptions) {
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new RangeError('Invalid recorder port');
   const requestLimit = positiveInteger(options.maxRequestBytes ?? 1024 * 1024, 'maxRequestBytes');
   const responseLimit = positiveInteger(options.maxResponseBytes ?? 1024 * 1024, 'maxResponseBytes');
+  const byteLimit = positiveInteger(options.maxCapturedBytes ?? recorderCaptureDefaults.maxCapturedBytes, 'maxCapturedBytes');
+  const eventLimit = positiveInteger(options.maxRecordedEvents ?? recorderCaptureDefaults.maxRecordedEvents, 'maxRecordedEvents');
+  const concurrencyLimit = positiveInteger(options.maxInFlightRequests ?? recorderCaptureDefaults.maxInFlightRequests, 'maxInFlightRequests');
   const timeoutMs = positiveInteger(options.timeoutMs ?? 5_000, 'timeoutMs', 0x7fff_ffff);
   const sensitiveHeaders = [...options.sensitiveHeaders ?? []];
   sensitiveHeaders.forEach((name) => validateHeaderName(name));
   const cassette: Cassette = { version: 1, redact: { headers: [], jsonPointers: [] }, events: [] };
   const startedAt = performance.now();
   const eventIdsByWebhookId = new Map<string, string>();
+  const active = new Set<Promise<void>>();
+  let capturedBytes = 0;
+  let reservedBytes = 0;
+  let reservedEvents = 0;
   let nextEvent = 1;
 
   async function handle(client: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -104,32 +126,60 @@ export function createRecorder(options: RecorderOptions) {
     if (mediaType !== 'application/json' && !/^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType ?? '')) {
       return rejectRequest(response, 415, 'Expected a JSON content type');
     }
-    if (Number(client.headers['content-length']) > requestLimit) {
+    const bodyBytes = Number(client.headers['content-length'] ?? 0);
+    if (bodyBytes > requestLimit) {
       return rejectRequest(response, 413, 'Request body exceeds configured size limit');
     }
 
-    let body: Buffer;
-    try {
-      body = await readBounded(client, requestLimit);
-    } catch (error) {
-      if (error instanceof RangeError) rejectRequest(response, 413, 'Request body exceeds configured size limit');
-      return;
+    const originalHeaders = forwardHeaders(client);
+    const sanitized = redactHeaders(recordedHeaders(originalHeaders), sensitiveHeaders);
+    // Only a single unambiguous header value can identify a duplicate.
+    const identity = client.headersDistinct['webhook-id'];
+    const webhookId = identity?.length === 1 && !identity[0].includes(',') ? identity[0].trim() : '';
+    // Count the retained body, path, serialized headers, and identity map key.
+    const bytes = bodyBytes + Buffer.byteLength(path) + Buffer.byteLength(JSON.stringify(sanitized.headers)) +
+      Buffer.byteLength(webhookId);
+    if (cassette.events.length + reservedEvents >= eventLimit) {
+      return rejectCapacity(response, 507, 'Recorder event limit reached');
     }
-    let rawBodyUtf8: string;
-    try {
-      rawBodyUtf8 = decodeJsonBody(body);
-    } catch (error) {
-      return rejectRequest(response, 400, (error as Error).message);
+    if (bytes > byteLimit - capturedBytes - reservedBytes) {
+      return rejectCapacity(response, 507, 'Recorder capture byte limit reached');
     }
-    if (response.destroyed) return;
+    reservedEvents++;
+    reservedBytes += bytes;
+    try {
+      let body: Buffer;
+      try {
+        body = await readBounded(client, bodyBytes);
+      } catch (error) {
+        if (error instanceof RangeError) rejectRequest(response, 413, 'Request body exceeds configured size limit');
+        return;
+      }
+      let rawBodyUtf8: string;
+      try {
+        rawBodyUtf8 = decodeJsonBody(body);
+      } catch (error) {
+        return rejectRequest(response, 400, (error as Error).message);
+      }
+      if (!response.destroyed) {
+        await forwardAndCapture(response, target, path, body, rawBodyUtf8, originalHeaders, sanitized, webhookId, bytes);
+      }
+    } finally {
+      reservedEvents--;
+      reservedBytes -= bytes;
+    }
+  }
 
+  async function forwardAndCapture(
+    response: ServerResponse, target: string, path: string, body: Buffer, rawBodyUtf8: string,
+    originalHeaders: string[], sanitized: ReturnType<typeof redactHeaders>, webhookId: string, bytes: number,
+  ): Promise<void> {
     const startTimeMs = performance.now() - startedAt;
     const controller = new AbortController();
     const abort = () => controller.abort();
     const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
     response.once('close', abort);
     try {
-      const originalHeaders = forwardHeaders(client);
       const headers: string[] = [];
       for (let i = 0; i < originalHeaders.length; i += 2) {
         if (originalHeaders[i].toLowerCase() !== 'expect') headers.push(originalHeaders[i], originalHeaders[i + 1]);
@@ -152,15 +202,11 @@ export function createRecorder(options: RecorderOptions) {
       const responseHeaders = forwardHeaders(incoming);
       const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
       if (status < 300 || status >= 400) {
-        // Only a single unambiguous header value can identify a duplicate.
-        const values = client.headersDistinct['webhook-id'];
-        const webhookId = values?.length === 1 ? values[0].trim() : '';
-        const hasIdentity = webhookId !== '' && !webhookId.includes(',');
-        const existingId = hasIdentity ? eventIdsByWebhookId.get(webhookId) : undefined;
+        const existingId = webhookId ? eventIdsByWebhookId.get(webhookId) : undefined;
         const eventId = existingId ?? 'event-' + nextEvent++;
-        if (hasIdentity && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
-        const sanitized = redactHeaders(recordedHeaders(originalHeaders), sensitiveHeaders);
+        if (webhookId && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
         cassette.events.push({ eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
+        capturedBytes += bytes;
         cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
       }
       response.writeHead(status, responseHeaders).end(responseBody);
@@ -180,7 +226,13 @@ export function createRecorder(options: RecorderOptions) {
 
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000, connectionsCheckingInterval: 1_000 },
     (client, response) => {
-      handle(client, response).catch(() => rejectRequest(response, 500, 'Recorder request failed'));
+      if (active.size >= concurrencyLimit) return rejectCapacity(response, 429, 'Recorder concurrent request limit reached');
+      const sent = finished(response, { cleanup: true }).catch(() => {});
+      const pending = handle(client, response)
+        .catch(() => rejectRequest(response, 500, 'Recorder request failed'))
+        .then(() => sent)
+        .finally(() => active.delete(pending));
+      active.add(pending);
     });
   let starting: Promise<URL> | undefined;
   let stopping: Promise<void> | undefined;
@@ -208,7 +260,9 @@ export function createRecorder(options: RecorderOptions) {
     stopping ??= starting.then(() => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections();
-    }), () => {}).finally(() => {
+    }), () => {}).then(async () => {
+      await Promise.allSettled(active);
+    }).finally(() => {
       starting = undefined;
       stopping = undefined;
     });

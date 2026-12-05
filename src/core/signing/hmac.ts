@@ -36,9 +36,10 @@ const DEFAULT_TIMESTAMP_HEADER = 'x-webhook-timestamp';
 const commonConfigKeys = ['provider', 'secretRefs', 'toleranceSeconds'];
 const genericConfigKeys = ['headerName', 'prefix', 'encoding', 'timestampHeader', 'template'];
 
+export const legacyGitHubSignatureHeader = 'x-hub-signature';
 export const providerSigningHeaders: readonly string[] = [
   'webhook-id', 'webhook-timestamp', 'webhook-signature', 'stripe-signature',
-  DEFAULT_SIGNATURE_HEADER, DEFAULT_TIMESTAMP_HEADER, 'x-hub-signature-256',
+  DEFAULT_SIGNATURE_HEADER, DEFAULT_TIMESTAMP_HEADER, legacyGitHubSignatureHeader, 'x-hub-signature-256',
 ];
 
 function base64Bytes(value: string): Buffer | null {

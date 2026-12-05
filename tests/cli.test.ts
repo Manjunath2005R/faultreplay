@@ -12,6 +12,7 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { runCli } from '../src/cli/index.ts';
+import { HTTP_RESPONSE_LIMIT } from '../src/core/http/response.ts';
 import { createHmacSigner } from '../src/core/signing/hmac.ts';
 
 const exec = promisify(execFile);
@@ -90,7 +91,8 @@ test('record forwards a live request and saves a redacted cassette on programmat
   const stop = new AbortController();
   const { output, io } = capture(stop.signal);
   const { promise: ready, resolve } = Promise.withResolvers<string>();
-  const recording = runCli(['record', '--target', target, '--out', cassette, '--redact-header', 'x-private'], {
+  const recording = runCli(['record', '--target', target, '--out', cassette, '--redact-header', 'x-private',
+    '--max-captured-bytes', '1048576', '--max-recorded-events', '1', '--max-in-flight-requests', '2'], {
     ...io,
     stdout(chunk) {
       io.stdout(chunk);
@@ -110,6 +112,11 @@ test('record forwards a live request and saves a redacted cassette on programmat
     });
     assert.equal(response.status, 204);
     assert.equal(forwarded, authorization);
+    const limited = await fetch(endpoint + '/payments', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body,
+    });
+    assert.equal(limited.status, 507);
+    assert.deepEqual(await limited.json(), { error: 'Recorder event limit reached' });
   } finally {
     stop.abort();
     assert.equal(await recording, 0);
@@ -150,6 +157,22 @@ test('diff handles additions, strict mode, escaped pointers, ignored fields and 
   const inconclusive = capture();
   assert.equal(await runCli(args, inconclusive.io), 3);
   assert.match(inconclusive.output.stdout, /inconclusive/);
+});
+
+test('diff cancels oversized HTTP input before EOF and reports an input error', { timeout: 4_000 }, async (t) => {
+  const closed = Promise.withResolvers<void>();
+  const target = await listen(t, (request, response) => {
+    if (request.url === '/baseline') return response.end('{}');
+    response.once('close', () => {
+      assert.equal(response.writableEnded, false);
+      closed.resolve();
+    });
+    response.write(Buffer.alloc(HTTP_RESPONSE_LIMIT + 65_536, ' '));
+  });
+  const { output, io } = capture();
+  assert.equal(await runCli(['diff', '--baseline', target + '/baseline', '--candidate', target + '/candidate'], io), 2);
+  assert.match(output.stderr, /Could not read the --candidate JSON input/);
+  await closed.promise;
 });
 
 test('diff reports changed HTTP response status separately from matching JSON', async (t) => {

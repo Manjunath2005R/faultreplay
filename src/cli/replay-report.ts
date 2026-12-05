@@ -2,11 +2,10 @@ import { createHash } from 'node:crypto';
 import { isCassettePath } from '../core/cassette/store.ts';
 import type { Cassette, ReplayResult } from '../core/chaos/replay.ts';
 import type { InvariantCheck, Json } from '../core/invariant/probe.ts';
-import { providerSigningHeaders } from '../core/signing/hmac.ts';
+import { createInvariantRedactor, REDACTED } from '../core/redaction.ts';
 import type { SignerConfig } from '../core/signing/hmac.ts';
 
 export const timerMax = 0x7fff_ffff;
-const redacted = '[REDACTED]';
 
 export type ReplayScenario = { mode: 'sequential' } |
   { mode: 'concurrent'; concurrency: number } |
@@ -88,35 +87,21 @@ export function isReplayReport(value: unknown, cassette: Cassette): value is Rep
 export function safeReplayResult(
   result: ReplayResult, checks: InvariantCheck[], cassette: Cassette, signingSecret?: string,
 ): Pick<ReplayReport, 'attempts' | 'invariants' | 'checks'> {
-  const sensitiveKeys = new Set([...providerSigningHeaders, ...cassette.redact.headers, 'authorization',
-    'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'secret', 'signingsecret', 'token', 'password',
-    'apikey', 'api_key', 'accesstoken', 'access_token', 'refreshtoken', 'refresh_token', 'credentials']);
-  const sensitivePointer = (pointer: string) => cassette.redact.jsonPointers.some((path) =>
-    pointer === path || pointer.startsWith(path + '/')) || pointer.slice(1).split('/').some((key) =>
-    sensitiveKeys.has(key.replaceAll('~1', '/').replaceAll('~0', '~').toLowerCase()));
-
-  function sensitive(value: Json, pointer: string, includeStrings: boolean): boolean {
-    if (sensitivePointer(pointer)) return true;
-    if (typeof value === 'string') return includeStrings || Boolean(signingSecret && value.includes(signingSecret));
-    if (value === null || typeof value !== 'object') return false;
-    return Object.entries(value).some(([key, child]) =>
-      Boolean(signingSecret && key.includes(signingSecret)) ||
-      sensitive(child, pointer + '/' + key.replaceAll('~', '~0').replaceAll('/', '~1'), includeStrings));
-  }
+  const sensitive = createInvariantRedactor(cassette.redact.headers, cassette.redact.jsonPointers, signingSecret);
 
   const safeChecks = checks.map((check) => sensitive(check.expected, check.pointer, false) ?
-    { ...check, expected: redacted } : check);
+    { ...check, expected: REDACTED } : check);
   return {
     checks: safeChecks,
     // The receiver can reflect request credentials in any response field.
     attempts: result.attempts.map((attempt) => ({ ...attempt,
-      eventId: signingSecret && attempt.eventId.includes(signingSecret) ? redacted : attempt.eventId,
+      eventId: signingSecret && attempt.eventId.includes(signingSecret) ? REDACTED : attempt.eventId,
       responseBody: null,
     })),
     invariants: result.invariants.map((invariant, index) => {
       const { expected, pointer } = safeChecks[index];
       if (invariant.verdict === 'error') return { ...invariant, expected };
-      const actual = sensitive(invariant.actual, pointer, !invariant.passed) ? redacted : invariant.actual;
+      const actual = sensitive(invariant.actual, pointer, !invariant.passed) ? REDACTED : invariant.actual;
       return { ...invariant, expected, actual };
     }),
   };

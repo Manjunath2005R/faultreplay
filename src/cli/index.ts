@@ -8,8 +8,9 @@ import { loadCassette, saveCassette, toReplayPlan } from '../core/cassette/store
 import { runReplay } from '../core/chaos/replay.ts';
 import { diffContract } from '../core/diff/contract.ts';
 import { exportRepro } from '../core/export/repro.ts';
+import { readBoundedResponse } from '../core/http/response.ts';
 import type { Json } from '../core/invariant/probe.ts';
-import { createRecorder } from '../core/recorder/proxy.ts';
+import { createRecorder, recorderCaptureDefaults } from '../core/recorder/proxy.ts';
 import { cassetteDigest, isCheckList, isPointer, isProvider, isReplayReport, safeReplayResult, timerMax } from './replay-report.ts';
 import type { ReplayReport, ReplayScenario } from './replay-report.ts';
 
@@ -26,6 +27,9 @@ const help = {
 Capture JSON POSTs on loopback and save the cassette on SIGINT or SIGTERM.
   --port <number>           Listen on this port (default: 0, an ephemeral port).
   --redact-header <name>    Redact this additional header (repeatable).
+  --max-captured-bytes <number>      Retained capture byte limit (default: ${recorderCaptureDefaults.maxCapturedBytes}).
+  --max-recorded-events <number>     Capture event limit (default: ${recorderCaptureDefaults.maxRecordedEvents}).
+  --max-in-flight-requests <number>  Concurrent request limit (default: ${recorderCaptureDefaults.maxInFlightRequests}).
   --json                    Emit one JSON object per lifecycle event.
   --help                    Show this command's help.
 `,
@@ -94,6 +98,9 @@ const recordOptions = {
   out: { type: 'string' },
   port: { type: 'string' },
   'redact-header': { type: 'string', multiple: true },
+  'max-captured-bytes': { type: 'string' },
+  'max-recorded-events': { type: 'string' },
+  'max-in-flight-requests': { type: 'string' },
 } as const;
 const diffOptions = {
   ...commonOptions,
@@ -179,7 +186,15 @@ async function record(args: string[], io: CliIo): Promise<number> {
     throw new CliError('--redact-header must be a valid header name.');
   }
 
-  const recorder = createRecorder({ upstream, port, sensitiveHeaders });
+  const recorder = createRecorder({
+    upstream, port, sensitiveHeaders,
+    maxCapturedBytes: numberOption(flags['max-captured-bytes'], 'max-captured-bytes',
+      recorderCaptureDefaults.maxCapturedBytes, 1, Number.MAX_SAFE_INTEGER),
+    maxRecordedEvents: numberOption(flags['max-recorded-events'], 'max-recorded-events',
+      recorderCaptureDefaults.maxRecordedEvents, 1, Number.MAX_SAFE_INTEGER),
+    maxInFlightRequests: numberOption(flags['max-in-flight-requests'], 'max-in-flight-requests',
+      recorderCaptureDefaults.maxInFlightRequests, 1, Number.MAX_SAFE_INTEGER),
+  });
   try {
     const url = (await recorder.start()).origin;
     io.stdout(flags.json ? JSON.stringify({ event: 'listening', url }) + '\n' : `Listening at ${url}\n`);
@@ -208,7 +223,7 @@ async function readDiffInput(input: string, label: string, signal?: AbortSignal)
       const timeout = AbortSignal.timeout(5_000);
       const response = await fetch(url, { redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       status = response.status;
-      text = await response.text();
+      text = await readBoundedResponse(response);
     } else {
       const bytes = await readFile(resolve(input), { signal });
       text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
