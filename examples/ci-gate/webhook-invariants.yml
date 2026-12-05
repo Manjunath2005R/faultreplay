@@ -1,0 +1,69 @@
+# Copy to .github/workflows/webhook-invariants.yml.
+name: Webhook invariants
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  webhook-invariants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Synthetic key for a loopback test receiver. Fork PRs need no repository secrets.
+      PAYMENT_WEBHOOK_SECRET: demo_local_payment_secret
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Verify concurrent duplicate deliveries
+        shell: bash
+        run: |
+          # Adapt the receiver command, origin, and fixture paths for your backend.
+          # The cassette contains multiple deliveries of the same event ID.
+          origin=http://127.0.0.1:4100
+          cassette=examples/payment-webhook/cassette.json
+          checks=examples/payment-webhook/invariants.json
+          output=tmp/webhook-invariants
+          mkdir -p "$output"
+
+          node examples/payment-webhook/server.ts --mode fixed --port 4100 &
+          receiver_pid=$!
+          trap 'kill "$receiver_pid" 2>/dev/null || true; wait "$receiver_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..30}; do
+            kill -0 "$receiver_pid"
+            if curl --fail --silent --max-time 1 "$origin/health" >/dev/null; then
+              break
+            fi
+            if [[ "$attempt" == 30 ]]; then
+              echo "Webhook receiver did not become healthy" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+          replay_status=0
+          npm run faultreplay -- replay --cassette "$cassette" --target "$origin" \
+            --mode concurrent --concurrency 3 \
+            --signing-provider stripe --signing-secret-env PAYMENT_WEBHOOK_SECRET \
+            --checks "$checks" --report "$output/report.json" || replay_status=$?
+
+          if [[ "$replay_status" != 0 && -s "$output/report.json" ]]; then
+            npm run faultreplay -- export --cassette "$cassette" \
+              --report "$output/report.json" --out-dir "$output/repro"
+          fi
+          exit "$replay_status"
+      - name: Upload replay report and repro
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: webhook-invariant-repro
+          path: tmp/webhook-invariants/
+          if-no-files-found: ignore

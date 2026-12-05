@@ -45,6 +45,7 @@ Replay captured deliveries and verify optional business state.
   --signing-provider <name>     standard-webhooks, stripe, or hmac-sha256.
   --signing-secret-env <name>   Read the signing key from this environment variable.
   --signing-tolerance-seconds <number>  Signing tolerance (default: 300).
+  --checks <file>               Read a JSON array of HTTP invariants instead of inline state flags.
   --state-path <path>           Same-origin state endpoint path, such as /state.
   --state-pointer <pointer>     JSON Pointer (empty string selects the whole document).
   --state-compare <mode>        value (default) or delta.
@@ -122,6 +123,7 @@ const replayOptions = {
   'signing-provider': { type: 'string' },
   'signing-secret-env': { type: 'string' },
   'signing-tolerance-seconds': { type: 'string' },
+  checks: { type: 'string' },
   'state-path': { type: 'string' },
   'state-pointer': { type: 'string' },
   'state-compare': { type: 'string' },
@@ -304,8 +306,19 @@ function parseScenario(flags: ReturnType<typeof parse<typeof replayOptions>>): R
     maxDelayMs: numberOption(flags['max-delay-ms'], 'max-delay-ms', 0, 0, timerMax) };
 }
 
-function parseStateCheck(flags: ReturnType<typeof parse<typeof replayOptions>>) {
+async function readReplayChecks(flags: ReturnType<typeof parse<typeof replayOptions>>) {
   const { 'state-path': path, 'state-pointer': pointer, 'state-compare': compare, 'state-expected': raw } = flags;
+  if (flags.checks !== undefined) {
+    if ([path, pointer, compare, raw].some((value) => value !== undefined)) {
+      throw new CliError('Use either --checks or inline --state-* flags.');
+    }
+    const checks = await readJsonFile(required(flags.checks, 'checks'), 'checks');
+    if (!isCheckList(checks) || checks.length === 0 ||
+        checks.some((check) => check.compare === 'delta' && typeof check.expected !== 'number')) {
+      throw new CliError('--checks must contain a nonempty array of HTTP invariant definitions with numeric deltas.');
+    }
+    return checks;
+  }
   if (path === undefined && pointer === undefined && compare === undefined && raw === undefined) return [];
   if (path === undefined || pointer === undefined || raw === undefined) {
     throw new CliError('State verification requires --state-path, --state-pointer, and --state-expected.');
@@ -342,7 +355,7 @@ async function replay(args: string[], io: CliIo): Promise<number> {
   const timeoutMs = numberOption(flags['timeout-ms'], 'timeout-ms', 5_000, 1, timerMax);
   const reportFile = flags.report === undefined ? undefined : resolve(required(flags.report, 'report'));
   if (reportFile === resolve(file)) throw new CliError('--report must differ from --cassette.');
-  const checks = parseStateCheck(flags);
+  const checks = await readReplayChecks(flags);
 
   const provider = flags['signing-provider'];
   const reference = flags['signing-secret-env'];

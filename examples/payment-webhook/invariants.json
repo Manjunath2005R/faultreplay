@@ -1,0 +1,20 @@
+[
+  {
+    "probe": {
+      "kind": "http",
+      "path": "/ledger/cust_demo_1"
+    },
+    "pointer": "/balance_paise",
+    "compare": "value",
+    "expected": 250000
+  },
+  {
+    "probe": {
+      "kind": "http",
+      "path": "/ledger/cust_demo_1"
+    },
+    "pointer": "/credited_count",
+    "compare": "value",
+    "expected": 1
+  }
+]

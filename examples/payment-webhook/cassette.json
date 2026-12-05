@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "redact": {
+    "headers": [
+      "stripe-signature"
+    ],
+    "jsonPointers": []
+  },
+  "events": [
+    {
+      "eventId": "evt_pay_captured_001",
+      "method": "POST",
+      "path": "/webhooks/payments",
+      "headers": {
+        "content-type": "application/json",
+        "stripe-signature": "[REDACTED]"
+      },
+      "rawBodyUtf8": "{ \"type\": \"payment.captured\", \"event_id\": \"evt_pay_captured_001\", \"payment_id\": \"pay_demo_001\", \"customer_id\": \"cust_demo_1\", \"amount_paise\": 250000, \"currency\": \"INR\" }"
+    },
+    {
+      "eventId": "evt_pay_captured_001",
+      "method": "POST",
+      "path": "/webhooks/payments",
+      "headers": {
+        "content-type": "application/json",
+        "stripe-signature": "[REDACTED]"
+      },
+      "rawBodyUtf8": "{ \"type\": \"payment.captured\", \"event_id\": \"evt_pay_captured_001\", \"payment_id\": \"pay_demo_001\", \"customer_id\": \"cust_demo_1\", \"amount_paise\": 250000, \"currency\": \"INR\" }"
+    },
+    {
+      "eventId": "evt_pay_captured_001",
+      "method": "POST",
+      "path": "/webhooks/payments",
+      "headers": {
+        "content-type": "application/json",
+        "stripe-signature": "[REDACTED]"
+      },
+      "rawBodyUtf8": "{ \"type\": \"payment.captured\", \"event_id\": \"evt_pay_captured_001\", \"payment_id\": \"pay_demo_001\", \"customer_id\": \"cust_demo_1\", \"amount_paise\": 250000, \"currency\": \"INR\" }"
+    }
+  ]
+}
