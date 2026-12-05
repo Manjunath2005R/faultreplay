@@ -103,11 +103,13 @@ export function createRecorder(options: RecorderOptions) {
   const cassette: Cassette = { version: 1, redact: { headers: [], jsonPointers: [] }, events: [] };
   const startedAt = performance.now();
   const eventIdsByWebhookId = new Map<string, string>();
+  const capturedSequences: number[] = [];
   const active = new Set<Promise<void>>();
   let capturedBytes = 0;
   let reservedBytes = 0;
   let reservedEvents = 0;
   let nextEvent = 1;
+  let nextAdmissionSequence = 0;
 
   async function handle(client: IncomingMessage, response: ServerResponse): Promise<void> {
     const target = client.url ?? '';
@@ -147,6 +149,7 @@ export function createRecorder(options: RecorderOptions) {
     }
     reservedEvents++;
     reservedBytes += bytes;
+    const sequence = nextAdmissionSequence++;
     try {
       let body: Buffer;
       try {
@@ -162,7 +165,7 @@ export function createRecorder(options: RecorderOptions) {
         return rejectRequest(response, 400, (error as Error).message);
       }
       if (!response.destroyed) {
-        await forwardAndCapture(response, target, path, body, rawBodyUtf8, originalHeaders, sanitized, webhookId, bytes);
+        await forwardAndCapture(response, target, path, body, rawBodyUtf8, originalHeaders, sanitized, webhookId, bytes, sequence);
       }
     } finally {
       reservedEvents--;
@@ -173,6 +176,7 @@ export function createRecorder(options: RecorderOptions) {
   async function forwardAndCapture(
     response: ServerResponse, target: string, path: string, body: Buffer, rawBodyUtf8: string,
     originalHeaders: string[], sanitized: ReturnType<typeof redactHeaders>, webhookId: string, bytes: number,
+    sequence: number,
   ): Promise<void> {
     const startTimeMs = performance.now() - startedAt;
     const controller = new AbortController();
@@ -205,7 +209,10 @@ export function createRecorder(options: RecorderOptions) {
         const existingId = webhookId ? eventIdsByWebhookId.get(webhookId) : undefined;
         const eventId = existingId ?? 'event-' + nextEvent++;
         if (webhookId && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
-        cassette.events.push({ eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
+        // Insert completed events in admission order without waiting for gaps to fill.
+        const index = capturedSequences.findLastIndex((captured) => captured < sequence) + 1;
+        capturedSequences.splice(index, 0, sequence);
+        cassette.events.splice(index, 0, { eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
         capturedBytes += bytes;
         cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
       }

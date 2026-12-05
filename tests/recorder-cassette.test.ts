@@ -243,6 +243,58 @@ for (const [limits, error] of [
   });
 }
 
+test('concurrent captures are saved and replayed in request admission order', { timeout: 10_000 }, async (t) => {
+  const firstReceived = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const abortedReceived = Promise.withResolvers<void>();
+  const received: (string | undefined)[] = [];
+  const { url } = await backend(t, async (req, res) => {
+    received.push(req.url);
+    req.resume();
+    if (req.url === '/aborted') {
+      abortedReceived.resolve();
+      return;
+    }
+    if (req.url === '/first') {
+      firstReceived.resolve();
+      await releaseFirst.promise;
+    }
+    res.writeHead(204).end();
+  });
+  const recorder = createRecorder({ upstream: url });
+  t.after(recorder.stop);
+  const proxy = await recorder.start();
+  const body = Buffer.from('{}');
+  const first = post(new URL('/first', proxy), body);
+  try {
+    await Promise.race([firstReceived.promise, first.then(() => assert.fail('First request did not reach upstream'))]);
+    assert.equal((await post(new URL('/invalid', proxy), Buffer.from('invalid'))).status, 400);
+    assert.equal((await post(new URL('/second', proxy), body)).status, 204);
+    assert.deepEqual(recorder.cassette.events.map(({ path }) => path), ['/second']);
+  } finally {
+    releaseFirst.resolve();
+    assert.equal((await first).status, 204);
+  }
+  assert.deepEqual(received, ['/first', '/second']);
+
+  const aborted = assert.rejects(post(new URL('/aborted', proxy), body), { code: 'ECONNRESET' });
+  await Promise.race([abortedReceived.promise, aborted.then(() => assert.fail('Request closed before reaching upstream'))]);
+  await recorder.stop();
+  await aborted;
+
+  const file = await cassetteFile(t);
+  await saveCassette(file, recorder.cassette);
+  const saved = await loadCassette(file);
+  assert.deepEqual(saved.events.map(({ path }) => path), ['/first', '/second']);
+
+  received.length = 0;
+  const plan = toReplayPlan(saved);
+  assert.equal(plan.mode, 'sequential');
+  const result = await runReplay(plan, { baseUrl: url });
+  assert.deepEqual(result.attempts.map(({ status }) => status), [204, 204]);
+  assert.deepEqual(received, ['/first', '/second']);
+});
+
 test('concurrency and pending capture reservations preserve prior events', { timeout: 10_000 }, async (t) => {
   for (const [limits, status, error] of [
     [{ maxInFlightRequests: 1 }, 429, 'Recorder concurrent request limit reached'],

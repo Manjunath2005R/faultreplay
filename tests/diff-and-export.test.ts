@@ -242,6 +242,53 @@ const walletReplay: ReplayResult = {
     reason: 'State did not match expected value' }],
 };
 
+test('runnable repros verify state created by delivery without a value baseline', async (t) => {
+  const paymentPlan: ReplayPlan = { ...walletPlan, mode: 'sequential', deliveries: [{ eventIndex: 0, sequence: 0 }] };
+  const paymentReplay: ReplayResult = {
+    attempts: walletReplay.attempts.slice(0, 1),
+    invariants: [{ verdict: 'pass', passed: true, expected: 'paid', actual: 'paid', reason: null }],
+  };
+  const bundle = exportRepro(paymentPlan, paymentReplay, [{
+    probe: { kind: 'http', path: '/state' }, pointer: '/status', compare: 'value', expected: 'paid',
+  }]);
+  const formats = [
+    { name: 'Node', command: process.execPath, args: ['--test'], file: 'repro.test.mjs', source: bundle.nodeTest },
+    { name: 'shell/cURL', command: shell, args: [], file: 'repro.sh', source: bundle.curl },
+  ];
+  for (const { name, command, args, file, source } of formats) {
+    await t.test(name, { skip: !command && 'POSIX shell unavailable' }, async (t) => {
+      let paid = false;
+      const visits: string[] = [];
+      const server = createServer((request, response) => {
+        if (request.method === 'POST' && request.url === '/events') {
+          request.resume();
+          paid = true;
+          visits.push('POST 204');
+          response.writeHead(204).end();
+        } else if (request.method === 'GET' && request.url === '/state') {
+          visits.push(paid ? 'GET 200' : 'GET 404');
+          if (paid) response.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"paid"}');
+          else response.writeHead(404).end();
+        } else {
+          response.writeHead(405).end();
+        }
+      }).listen(0, '127.0.0.1');
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      await once(server, 'listening');
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const env: NodeJS.ProcessEnv = { ...process.env, FAULTREPLAY_TARGET: 'http://127.0.0.1:' + address.port };
+      delete env.NODE_TEST_CONTEXT;
+      const directory = await mkdtemp(join(tmpdir(), 'faultreplay-create-state-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const artifact = join(directory, file);
+      await writeFile(artifact, source);
+      await runFile(command!, [...args, artifact], { env, timeout: 10_000 });
+      assert.deepEqual(visits, ['POST 204', 'GET 200']);
+    });
+  }
+});
+
 test('state probes and standalone Node repro cancel oversized responses before EOF', { timeout: 10_000 }, async (t) => {
   const closed: Promise<void>[] = [];
   const server = createServer((request, response) => {
@@ -276,7 +323,7 @@ test('state probes and standalone Node repro cancel oversized responses before E
   delete env.NODE_TEST_CONTEXT;
   await assert.rejects(runFile(process.execPath, ['--test', artifact], { env, timeout: 7_000 }),
     (error: { code: number; stdout: string }) => error.code === 1 && /State probe 1 failed/.test(error.stdout));
-  assert.equal(closed.length, 3);
+  assert.equal(closed.length, 2);
   await Promise.all(closed);
 });
 
