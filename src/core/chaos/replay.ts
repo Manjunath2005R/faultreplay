@@ -15,7 +15,8 @@ export interface Cassette {
     rawBodyUtf8: string;
     upstream?:
       | { outcome: 'response'; status: number }
-      | { outcome: 'timeout' | 'upstream_error'; status: null };
+      | { outcome: 'timeout'; status: null }
+      | { outcome: 'upstream_error' | 'client_aborted'; status: number | null };
   }[];
 }
 

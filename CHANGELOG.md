@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1 (2026-12-06)
+
+- Preserve dispatched deliveries in admission order when the sender disconnects or the upstream response is truncated. Cassettes record `client_aborted` or `upstream_error` and retain an observed upstream status for these outcomes. Existing v1 cassettes remain readable.
+- Cover both retry paths with saved-cassette replay tests that detect duplicate credits even when both replay deliveries return HTTP `204`.
+
 ## v1.4.0 (2026-12-06)
 
 - The recorder keeps deliveries that time out or encounter an upstream error before a response, preserving admission order and recording the upstream outcome. Existing v1 cassettes remain readable.

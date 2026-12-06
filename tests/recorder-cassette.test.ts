@@ -35,11 +35,12 @@ async function cassetteFile(t: TestContext) {
   return join(directory, 'cassette.json');
 }
 
-function post(url: URL, body: Buffer, headers: Record<string, string> = {}) {
+function post(url: URL, body: Buffer, headers: Record<string, string> = {}, signal?: AbortSignal) {
   return new Promise<{ status: number | undefined; headers: import('node:http').IncomingHttpHeaders; body: string }>(
     (resolve, reject) => {
       const req = request(url, {
         method: 'POST',
+        signal,
         headers: { 'content-type': 'application/json', 'content-length': String(body.length), ...headers },
       }, async (res) => {
         try {
@@ -248,10 +249,12 @@ test('concurrent captures are saved and replayed in request admission order', { 
   const releaseFirst = Promise.withResolvers<void>();
   const abortedReceived = Promise.withResolvers<void>();
   const received: (string | undefined)[] = [];
+  let holdAborted = true;
   const { url } = await backend(t, async (req, res) => {
     received.push(req.url);
     req.resume();
-    if (req.url === '/aborted') {
+    if (req.url === '/aborted' && holdAborted) {
+      holdAborted = false;
       abortedReceived.resolve();
       return;
     }
@@ -285,14 +288,18 @@ test('concurrent captures are saved and replayed in request admission order', { 
   const file = await cassetteFile(t);
   await saveCassette(file, recorder.cassette);
   const saved = await loadCassette(file);
-  assert.deepEqual(saved.events.map(({ path }) => path), ['/first', '/second']);
+  assert.deepEqual(saved.events.map(({ path, upstream }) => [path, upstream]), [
+    ['/first', { outcome: 'response', status: 204 }],
+    ['/second', { outcome: 'response', status: 204 }],
+    ['/aborted', { outcome: 'client_aborted', status: null }],
+  ]);
 
   received.length = 0;
   const plan = toReplayPlan(saved);
   assert.equal(plan.mode, 'sequential');
   const result = await runReplay(plan, { baseUrl: url });
-  assert.deepEqual(result.attempts.map(({ status }) => status), [204, 204]);
-  assert.deepEqual(received, ['/first', '/second']);
+  assert.deepEqual(result.attempts.map(({ status }) => status), [204, 204, 204]);
+  assert.deepEqual(received, ['/first', '/second', '/aborted']);
 });
 
 test('concurrency and pending capture reservations preserve prior events', { timeout: 10_000 }, async (t) => {
@@ -329,9 +336,10 @@ test('concurrency and pending capture reservations preserve prior events', { tim
       release.resolve();
       assert.equal((await pending).status, 302);
     }
-    assert.equal((await post(new URL('/retry', proxy), body)).status, 204);
-    assert.deepEqual(requests, ['/first', '/pending', '/retry']);
-    assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/first', '/retry']);
+    const expectedPaths = status === 429 ? ['/first', '/pending', '/retry'] : ['/first', '/pending'];
+    assert.equal((await post(new URL('/retry', proxy), body)).status, status === 429 ? 204 : 507);
+    assert.deepEqual(requests, expectedPaths);
+    assert.deepEqual(recorder.cassette.events.map((event) => event.path), expectedPaths);
   }
 });
 
@@ -357,7 +365,11 @@ test('passes through redirects and rejects unsupported or oversized traffic', as
   assert.equal((await post(new URL('/large', address), Buffer.from('{}'))).status, 502);
   assert.equal((await post(address, Buffer.from('{}'))).status, 200);
   assert.deepEqual(paths, ['/redirect', '/large', '/']);
-  assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/']);
+  assert.deepEqual(recorder.cassette.events.map(({ path, upstream }) => [path, upstream]), [
+    ['/redirect', { outcome: 'response', status: 302 }],
+    ['/large', { outcome: 'upstream_error', status: 200 }],
+    ['/', { outcome: 'response', status: 200 }],
+  ]);
 });
 
 test('captures stalled responses and upstream disconnects but excludes connection refusals', async (t) => {
@@ -437,6 +449,77 @@ test('persists a timed-out delivery and its retry, then replays the duplicate cr
   assert.equal(replay.invariants[0].verdict, 'fail');
   assert.equal(replay.invariants[0].actual, 200);
 });
+
+for (const failure of ['client_aborted', 'upstream_error'] as const) {
+  const disconnect = failure === 'client_aborted';
+  const description = disconnect ? 'a sender disconnect' : 'a truncated upstream response';
+  test(`persists ${description} and its retry, then replays the duplicate credit`, { timeout: 10_000 }, async (t) => {
+    const firstCredited = Promise.withResolvers<void>();
+    const firstClosed = Promise.withResolvers<void>();
+    let balance = 0;
+    let firstDelivery = true;
+    const { url } = await backend(t, async (req, res) => {
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({ balance }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      balance += JSON.parse(Buffer.concat(chunks).toString('utf8')).credit;
+      if (firstDelivery) {
+        firstDelivery = false;
+        res.once('close', firstClosed.resolve);
+        firstCredited.resolve();
+        if (!disconnect) {
+          const socket = req.socket;
+          res.writeHead(200, { 'Content-Length': '10' });
+          res.write('x', () => socket.destroy());
+        }
+        return;
+      }
+      res.writeHead(204).end();
+    });
+    const recorder = createRecorder({ upstream: url, timeoutMs: 5_000, maxInFlightRequests: 2 });
+    t.after(recorder.stop);
+    const proxy = await recorder.start();
+    const body = Buffer.from('{"credit":100}');
+    const headers = { 'webhook-id': 'payment-retry' };
+    const sender = new AbortController();
+    const first = post(proxy, body, headers, sender.signal);
+    if (disconnect) {
+      const firstAborted = assert.rejects(first, { code: 'ABORT_ERR' });
+      await Promise.race([firstCredited.promise, firstAborted.then(() => assert.fail('Sender closed before upstream credit'))]);
+      assert.equal(balance, 100);
+      sender.abort();
+      // Start the retry without waiting for the first upstream connection to close.
+      const retry = post(proxy, body, headers);
+      await firstAborted;
+      assert.equal((await retry).status, 204);
+      await firstClosed.promise;
+    } else {
+      assert.equal((await first).status, 502);
+      assert.equal(balance, 100);
+      assert.equal((await post(proxy, body, headers)).status, 204);
+    }
+    assert.equal(balance, 200);
+    await recorder.stop();
+
+    const file = await cassetteFile(t);
+    await saveCassette(file, recorder.cassette);
+    const saved = await loadCassette(file);
+    assert.deepEqual(saved.events.map(({ eventId, upstream }) => [eventId, upstream]), [
+      ['event-1', { outcome: failure, status: disconnect ? null : 200 }],
+      ['event-1', { outcome: 'response', status: 204 }],
+    ]);
+    balance = 0;
+    const replay = await runReplay(toReplayPlan(saved), { baseUrl: url, invariants: [
+      { probe: { kind: 'http', path: '/state' }, pointer: '/balance', compare: 'delta', expected: 100 },
+    ] });
+    assert.deepEqual(replay.attempts.map(({ status }) => status), [204, 204]);
+    assert.equal(replay.invariants[0].verdict, 'fail');
+    assert.equal(replay.invariants[0].actual, 200);
+  });
+}
 
 test('rejects malformed JSON, schema versions, and unsafe entries without leaking originals', async (t) => {
   const file = await cassetteFile(t);

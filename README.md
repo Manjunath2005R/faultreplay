@@ -42,7 +42,7 @@ npm run faultreplay -- --help
 **Distribution & Platform Notes**
 
 - **Distribution.** FaultReplay ships as a zero-build source repository and a checksummed GitHub release archive. Run it with `node src/cli/index.ts` from the repository root. npm registry publishing is disabled.
-- **Cross-Platform Test Count.** On Windows with Git Bash, all 107 tests pass with zero skips. Windows runs 101 tests and skips six POSIX shell export tests when `FAULTREPLAY_TEST_SHELL` is unset, even with `sh` and `curl` on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell. You can also set `FAULTREPLAY_TEST_SHELL` to `sh` if it's on `PATH`.
+- **Cross-Platform Test Count.** On Windows with Git Bash, all 109 tests pass with zero skips. Windows reports 103 passes and skips six POSIX shell export tests when `FAULTREPLAY_TEST_SHELL` is unset, even with `sh` and `curl` on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell. You can also set `FAULTREPLAY_TEST_SHELL` to `sh` if it's on `PATH`.
 
 ### Local sandbox
 
@@ -90,7 +90,7 @@ curl --fail --silent --show-error -H 'Content-Type: application/json' \
   --data-binary '{"amountPaise":500000}' http://127.0.0.1:4101/payments
 ```
 
-Press Ctrl+C in the recorder terminal to save the cassette. The recorder saves admitted deliveries in admission order, including connected upstream attempts that time out (`504`) or fail before a response (`502`). New captures include `upstream.outcome` (`response`, `timeout`, or `upstream_error`) and `upstream.status` (the completed response status or `null`). Older v1 cassettes still load and replay.
+Press Ctrl+C in the recorder terminal to save the cassette. The recorder saves deliveries dispatched over an upstream connection in admission order. It records complete responses, including redirects, as `response`. It also records timeouts (`timeout`, HTTP `504`), sender disconnects (`client_aborted`), and upstream failures such as truncated responses (`upstream_error`, HTTP `502`). The cassette's `upstream.status` stores the observed HTTP status for responses, upstream errors, and sender disconnects when headers are available. It is `null` for timeouts or when the recorder received no headers. Older v1 cassettes still load and replay.
 
 Keep the receiver running and execute the following from the third terminal. The replay checks that this single delivery increases the wallet by `500000` paise. The diff checks that the live state still has the baseline JSON shape. `MSYS2_ARG_CONV_EXCL` preserves the HTTP path and JSON Pointer when running from Git Bash on Windows.
 
