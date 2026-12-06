@@ -158,7 +158,8 @@ function deadlines({ mode, seed, maxDelayMs, deliveries }) {
 async function reproduce() {
   const base = target();
   const keys = loadKeys(data.signer);
-  const before = await Promise.all(data.assertions.map((check) => readState(base, check, check.index)));
+  const before = await Promise.all(data.assertions.map((check) =>
+    check.compare === 'delta' ? readState(base, check, check.index) : undefined));
   const expected = new Map(data.attempts.map(({ sequence, status }) => [sequence, status]));
   const active = new Set();
   const observed = [];
@@ -183,7 +184,8 @@ async function reproduce() {
     assert(observed[sequence] === status, 'HTTP status differed for delivery ' + sequence);
   }
   for (const [index, check] of data.assertions.entries()) {
-    assert(!before[index].error && !after[index].error, before[index].error ?? after[index].error);
+    const baselineError = before[index]?.error;
+    assert(!baselineError && !after[index].error, baselineError ?? after[index].error);
     let value = after[index].value;
     if (check.compare === 'delta') {
       const baseline = before[index].value;

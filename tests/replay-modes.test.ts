@@ -95,7 +95,7 @@ test('sequential replay and its invariant wait for EOF after the telemetry cap',
     invariants: [{ probe: { kind: 'http', path: '/state' }, pointer: '/healthy', compare: 'value', expected: true }],
   });
 
-  assert.deepEqual(order, ['probe:true', 'first finished', 'second started', 'probe:false']);
+  assert.deepEqual(order, ['first finished', 'second started', 'probe:false']);
   assert.deepEqual(attempts.map(({ status, failureReason }) => [status, failureReason]), [[200, null], [204, null]]);
   assert.ok(attempts[0].responseBody !== null);
   assert.equal(Buffer.byteLength(attempts[0].responseBody, 'utf8'), cap - 1);

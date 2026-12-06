@@ -121,8 +121,8 @@ export async function probeInvariant(check: InvariantCheck, options: ProbeOption
   return compareState(check, await readState(check, options));
 }
 
-/** Read the baseline now and return a check to run after deliveries settle. */
+/** Read a baseline for delta checks and return a check to run after deliveries settle. */
 export async function prepareInvariant(check: InvariantCheck, options: ProbeOptions) {
-  const before = await readState(check, options);
+  const before = check.compare === 'delta' ? await readState(check, options) : undefined;
   return async (): Promise<InvariantResult> => compareState(check, await readState(check, options), before);
 }

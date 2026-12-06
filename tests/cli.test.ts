@@ -362,6 +362,49 @@ test('recorded duplicate deliveries fail signed replay until deduplication is en
     assert.equal(mismatch.output.stdout, '');
   });
 
+test('replay verifies state created by delivery and still requires a baseline for deltas', async (t) => {
+  let paid = false;
+  const visits: string[] = [];
+  const target = await listen(t, (request, response) => {
+    if (request.method === 'POST' && request.url === '/events') {
+      request.resume();
+      paid = true;
+      visits.push('POST 204');
+      response.writeHead(204).end();
+    } else if (request.method === 'GET' && request.url === '/state') {
+      visits.push(paid ? 'GET 200' : 'GET 404');
+      if (paid) response.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"paid"}');
+      else response.writeHead(404).end();
+    } else {
+      response.writeHead(405).end();
+    }
+  });
+  const cassette = join(await directory(t), 'cassette.json');
+  await writeFile(cassette, JSON.stringify({
+    version: 1, redact: { headers: [], jsonPointers: [] },
+    events: [{ eventId: 'payment-1', method: 'POST', path: '/events', headers: {}, rawBodyUtf8: '{}' }],
+  }));
+  const replay = ['replay', '--cassette', cassette, '--target', target,
+    '--state-path', '/state', '--state-pointer', '/status', '--json'];
+
+  const delta = capture();
+  assert.equal(await runCli([...replay, '--state-compare', 'delta', '--state-expected', '1'], delta.io), 1);
+  assert.deepEqual(JSON.parse(delta.output.stdout).invariants, [{
+    verdict: 'error', passed: false, actual: null, expected: 1, reason: 'State endpoint returned HTTP 404',
+  }]);
+  assert.deepEqual(visits, ['GET 404', 'POST 204', 'GET 200']);
+
+  paid = false;
+  visits.length = 0;
+  const value = capture();
+  assert.equal(await runCli([...replay, '--state-compare', 'value', '--state-expected', '"paid"'], value.io), 0,
+    value.output.stderr || value.output.stdout);
+  assert.deepEqual(JSON.parse(value.output.stdout).invariants, [{
+    verdict: 'pass', passed: true, actual: 'paid', expected: 'paid', reason: null,
+  }]);
+  assert.deepEqual(visits, ['POST 204', 'GET 200']);
+});
+
 test('replay and export reject invalid usage before dispatch or output', async () => {
   for (const [args, diagnostic] of [
     [['replay'], /--cassette is required/],
