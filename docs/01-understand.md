@@ -78,3 +78,15 @@ ordering, and concurrency. Measured latency can vary between runs.
    shell hook is rejected before dispatch. One Playwright smoke test runs the
    bundled duplicate scenario and verifies that its attempt count and invariant
    verdict appear in the browser.
+
+### Implementation Status & Scope Reconciliation
+
+Browser and UI verification used the [sandbox comparison screenshot](assets/sandbox-compare.png)
+and the `live-sandbox-smoke` job in [scheduled-verify.yml](../.github/workflows/scheduled-verify.yml),
+without adding Playwright or other browser-driver dependencies. The job checks the
+live Render [homepage](https://faultreplay.onrender.com) and [`/health`](https://faultreplay.onrender.com/health),
+then asserts that `POST /api/compare` returns three HTTP 204 deliveries per receiver
+and reports a failing invariant for the buggy receiver and a passing invariant for the fixed one.
+
+The [consolidated 9-step Codex fix-and-verify record](../CODEX_EVIDENCE_PACK/README.md#consolidated-end-to-end-codex-failure-to-fix-walkthrough-9-steps)
+traces the recorder fixes from `v1.4.0` reproduction through `v1.4.1` verification.
