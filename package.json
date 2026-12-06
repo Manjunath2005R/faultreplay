@@ -1,6 +1,6 @@
 {
   "name": "faultreplay",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Deterministic failure-reproduction and verification engine for webhooks and event-driven APIs",
   "private": true,
   "scripts": {
@@ -15,7 +15,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.2.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

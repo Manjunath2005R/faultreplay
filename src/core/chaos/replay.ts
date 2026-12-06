@@ -13,6 +13,9 @@ export interface Cassette {
     path: string;
     headers: Record<string, string>;
     rawBodyUtf8: string;
+    upstream?:
+      | { outcome: 'response'; status: number }
+      | { outcome: 'timeout' | 'upstream_error'; status: null };
   }[];
 }
 

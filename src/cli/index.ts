@@ -71,6 +71,8 @@ Exit codes: 0 compatible, 1 breaking, 2 invalid usage or input error, 3 inconclu
 Render a deterministic repro from a cassette and its replay report.
   --out-dir <dir>               Write repro.test.mjs, repro.sh, and repro.md.
   --format <format>             Print one of node, sh, or md to stdout.
+  --mode <mode>                 verify-fix requires HTTP 2xx (default).
+                                reproduce-incident matches statuses in the replay report.
   --checks <file>               Read original HTTP invariant definitions as a JSON array.
   --help                        Show this command's help.
 
@@ -136,6 +138,7 @@ const exportOptions = {
   report: { type: 'string' },
   'out-dir': { type: 'string' },
   format: { type: 'string' },
+  mode: { type: 'string' },
   checks: { type: 'string' },
 } as const;
 
@@ -431,6 +434,10 @@ async function exportArtifacts(args: string[], io: CliIo): Promise<number> {
   if (format !== undefined && format !== 'node' && format !== 'sh' && format !== 'md') {
     throw new CliError('--format must be node, sh, or md.');
   }
+  const mode = flags.mode ?? 'verify-fix';
+  if (mode !== 'verify-fix' && mode !== 'reproduce-incident') {
+    throw new CliError('--mode must be verify-fix or reproduce-incident.');
+  }
 
   const cassette = await readCassette(cassetteFile);
   const report = await readJsonFile(reportFile, 'report');
@@ -446,7 +453,7 @@ async function exportArtifacts(args: string[], io: CliIo): Promise<number> {
     secretRefs: ['FAULTREPLAY_WEBHOOK_SECRET'] as const } : undefined;
   const { cassette: replayCassette, deliveries } = toReplayPlan(cassette, signer);
   const plan = { ...report.scenario, cassette: replayCassette, deliveries, signer };
-  const bundle = exportRepro(plan, report, suppliedChecks ?? report.checks, report.timeoutMs);
+  const bundle = exportRepro(plan, report, suppliedChecks ?? report.checks, report.timeoutMs, mode);
   if (format) {
     io.stdout({ node: bundle.nodeTest, sh: bundle.curl, md: bundle.agentFixBriefMarkdown }[format]);
     return 0;

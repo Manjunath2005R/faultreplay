@@ -405,6 +405,73 @@ test('replay verifies state created by delivery and still requires a baseline fo
   assert.deepEqual(visits, ['POST 204', 'GET 200']);
 });
 
+test('CLI exports a 500 incident in fix verification and recorded status modes', async (t) => {
+  let status = 500;
+  let paid = false;
+  const target = await listen(t, (req, res) => {
+    if (req.method === 'GET') {
+      res.end(JSON.stringify({ paid }));
+      return;
+    }
+    req.resume();
+    req.once('end', () => {
+      paid = true;
+      res.writeHead(status).end();
+    });
+  });
+  const dir = await directory(t);
+  const cassette = join(dir, 'cassette.json');
+  const report = join(dir, 'report.json');
+  await writeFile(cassette, JSON.stringify({
+    version: 1, redact: { headers: [], jsonPointers: [] },
+    events: [{ eventId: 'payment-1', method: 'POST', path: '/events', headers: {}, rawBodyUtf8: '{}' }],
+  }));
+  const incident = capture();
+  assert.equal(await runCli(['replay', '--cassette', cassette, '--target', target, '--report', report,
+    '--state-path', '/state', '--state-pointer', '/paid', '--state-expected', 'true'], incident.io), 1);
+  const evidence = JSON.parse(await readFile(report, 'utf8'));
+  assert.equal(evidence.attempts[0].status, 500);
+  assert.equal(evidence.invariants[0].passed, true);
+
+  const env: NodeJS.ProcessEnv = { ...process.env, FAULTREPLAY_TARGET: target };
+  delete env.NODE_TEST_CONTEXT;
+  const shell = process.env.FAULTREPLAY_TEST_SHELL ?? (process.platform === 'win32' ? undefined : 'sh');
+  for (const [format, command, args, extension] of [
+    ['node', execPath, ['--test'], '.test.mjs'],
+    ['sh', shell, [], '.sh'],
+  ] as const) {
+    await t.test(format, { skip: !command && 'POSIX shell unavailable' }, async () => {
+      const base = ['export', '--cassette', cassette, '--report', report, '--format', format];
+      const verify = capture();
+      const recorded = capture();
+      assert.equal(await runCli(base, verify.io), 0, verify.output.stderr);
+      assert.equal(await runCli([...base, '--mode', 'reproduce-incident'], recorded.io), 0, recorded.output.stderr);
+      const verifyFile = join(dir, 'verify' + extension);
+      const recordedFile = join(dir, 'recorded' + extension);
+      await writeFile(verifyFile, verify.output.stdout);
+      await writeFile(recordedFile, recorded.output.stdout);
+      const run = (file: string) => {
+        paid = false;
+        return exec(command!, [...args, file], { env, timeout: 10_000 });
+      };
+      status = 500;
+      await assert.rejects(run(verifyFile), (error: { code: number; stdout: string; stderr: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout + error.stderr, /Expected HTTP 2xx for delivery 0, received 500/);
+        return true;
+      });
+      await run(recordedFile);
+      status = 204;
+      await run(verifyFile);
+      await assert.rejects(run(recordedFile), (error: { code: number; stdout: string; stderr: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout + error.stderr, /HTTP status differed for delivery 0/);
+        return true;
+      });
+    });
+  }
+});
+
 test('replay and export reject invalid usage before dispatch or output', async () => {
   for (const [args, diagnostic] of [
     [['replay'], /--cassette is required/],
@@ -415,6 +482,8 @@ test('replay and export reject invalid usage before dispatch or output', async (
     [['export'], /--cassette is required/],
     [['export', '--cassette', 'unused.json'], /--report is required/],
     [['export', '--cassette', 'unused.json', '--report', 'unused.json'], /--out-dir or --format/],
+    [['export', '--cassette', 'unused.json', '--report', 'unused.json', '--format', 'node', '--mode', 'invalid'],
+      /--mode must be verify-fix or reproduce-incident/],
   ] as const) {
     const invalid = capture();
     assert.equal(await runCli([...args], invalid.io), 2);

@@ -360,10 +360,13 @@ test('passes through redirects and rejects unsupported or oversized traffic', as
   assert.deepEqual(recorder.cassette.events.map((event) => event.path), ['/']);
 });
 
-test('times out stalled upstream responses and recovers after a connection refusal', async (t) => {
+test('captures stalled responses and upstream disconnects but excludes connection refusals', async (t) => {
   const listener: RequestListener = (req, res) => {
     if (req.url === '/stall') {
       res.writeHead(200).write('partial');
+    } else if (req.url === '/disconnect') {
+      req.once('end', () => req.socket.destroy());
+      req.resume();
     } else {
       res.end('ok');
     }
@@ -373,11 +376,66 @@ test('times out stalled upstream responses and recovers after a connection refus
   t.after(() => recorder.stop());
   const address = await recorder.start();
   assert.equal((await post(new URL('/stall', address), Buffer.from('{}'))).status, 504);
+  assert.equal((await post(new URL('/disconnect', address), Buffer.from('{}'))).status, 502);
   assert.equal((await post(address, Buffer.from('{}'))).status, 200);
   await new Promise<void>((resolve) => server.close(() => resolve()));
   assert.equal((await post(address, Buffer.from('{}'))).status, 502);
   await new Promise<void>((resolve) => server.listen(Number(url.port), '127.0.0.1', resolve));
   assert.equal((await post(address, Buffer.from('{}'))).status, 200);
+  const file = await cassetteFile(t);
+  await saveCassette(file, recorder.cassette);
+  const saved = await loadCassette(file);
+  assert.deepEqual(saved.events.map(({ path, upstream }) => [path, upstream]), [
+    ['/stall', { outcome: 'timeout', status: null }],
+    ['/disconnect', { outcome: 'upstream_error', status: null }],
+    ['/', { outcome: 'response', status: 200 }],
+    ['/', { outcome: 'response', status: 200 }],
+  ]);
+});
+
+test('persists a timed-out delivery and its retry, then replays the duplicate credit', { timeout: 10_000 }, async (t) => {
+  let balance = 0;
+  let stallFirstDelivery = true;
+  const { url } = await backend(t, async (req, res) => {
+    if (req.method === 'GET') {
+      res.end(JSON.stringify({ balance }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    balance += JSON.parse(Buffer.concat(chunks).toString('utf8')).credit;
+    if (stallFirstDelivery) {
+      stallFirstDelivery = false;
+      return;
+    }
+    res.writeHead(204).end();
+  });
+  const recorder = createRecorder({ upstream: url, timeoutMs: 500, maxRecordedEvents: 2 });
+  t.after(recorder.stop);
+  const proxy = await recorder.start();
+  const body = Buffer.from('{"credit":100}');
+  const headers = { 'webhook-id': 'payment-retry' };
+  assert.equal((await post(proxy, body, headers)).status, 504);
+  assert.equal(balance, 100);
+  assert.equal((await post(proxy, body, headers)).status, 204);
+  assert.equal(balance, 200);
+  assert.equal((await post(proxy, body, headers)).status, 507);
+  await recorder.stop();
+
+  const file = await cassetteFile(t);
+  await saveCassette(file, recorder.cassette);
+  const saved = await loadCassette(file);
+  assert.deepEqual(saved.events.map(({ eventId, upstream }) => [eventId, upstream]), [
+    ['event-1', { outcome: 'timeout', status: null }],
+    ['event-1', { outcome: 'response', status: 204 }],
+  ]);
+  balance = 0;
+  const replay = await runReplay(toReplayPlan(saved), { baseUrl: url, invariants: [
+    { probe: { kind: 'http', path: '/state' }, pointer: '/balance', compare: 'delta', expected: 100 },
+  ] });
+  assert.deepEqual(replay.attempts.map(({ status }) => status), [204, 204]);
+  assert.equal(replay.invariants[0].verdict, 'fail');
+  assert.equal(replay.invariants[0].actual, 200);
 });
 
 test('rejects malformed JSON, schema versions, and unsafe entries without leaking originals', async (t) => {
@@ -397,5 +455,11 @@ test('rejects malformed JSON, schema versions, and unsafe entries without leakin
   await assert.rejects(loadCassette(file), /unredacted sensitive header/);
   await saveCassette(file, unsanitized);
   assert.doesNotMatch(await readFile(file, 'utf8'), /save-fixture-secret/);
-  assert.equal((await loadCassette(file)).events[0].headers.authorization, '[REDACTED]');
+  const legacy = await loadCassette(file);
+  assert.equal(legacy.events[0].headers.authorization, '[REDACTED]');
+  assert.equal(Object.hasOwn(legacy.events[0], 'upstream'), false);
+  for (const upstream of [{ outcome: 'unknown', status: null }, { outcome: 'timeout', status: 504 }]) {
+    await writeFile(file, JSON.stringify({ ...legacy, events: [{ ...legacy.events[0], upstream }] }));
+    await assert.rejects(loadCassette(file), /upstream outcome or status/);
+  }
 });

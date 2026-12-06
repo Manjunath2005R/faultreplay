@@ -1,5 +1,7 @@
 # FaultReplay operations
 
+Run the CLI and sandbox with Node.js `>=24.2.0`.
+
 ## Deployment Boundary
 
 The [public Render sandbox](https://faultreplay.onrender.com) is a bounded, single-process demo. It runs bundled fixtures only and keeps session state in memory. Keep customer data out of the sandbox. Multi-tenant storage and durability are outside its scope. A restart or deploy clears session state.

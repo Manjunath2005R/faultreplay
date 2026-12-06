@@ -183,6 +183,21 @@ export function createRecorder(options: RecorderOptions) {
     const abort = () => controller.abort();
     const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
     response.once('close', abort);
+    let connected = false;
+    let upstreamStatus: number | undefined;
+
+    function capture(upstream: NonNullable<Cassette['events'][number]['upstream']>) {
+      const existingId = webhookId ? eventIdsByWebhookId.get(webhookId) : undefined;
+      const eventId = existingId ?? 'event-' + nextEvent++;
+      if (webhookId && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
+      // Insert completed events in admission order without waiting for gaps to fill.
+      const index = capturedSequences.findLastIndex((captured) => captured < sequence) + 1;
+      capturedSequences.splice(index, 0, sequence);
+      cassette.events.splice(index, 0, { eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8, upstream });
+      capturedBytes += bytes;
+      cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
+    }
+
     try {
       const headers: string[] = [];
       for (let i = 0; i < originalHeaders.length; i += 2) {
@@ -193,28 +208,26 @@ export function createRecorder(options: RecorderOptions) {
         const outbound = request(upstream, {
           method: 'POST', path: target, headers, agent: false, signal: controller.signal,
         }, resolve);
+        outbound.once('socket', (socket) => {
+          if (socket.connecting) socket.once('connect', () => { connected = true; });
+          else connected = true;
+        });
         outbound.once('error', reject);
-        outbound.once('upgrade', (_message, socket) => {
+        outbound.once('upgrade', (message, socket) => {
+          upstreamStatus = message.statusCode;
           socket.destroy();
           reject(new Error('Upstream upgrades are unsupported'));
         });
         outbound.end(body);
       });
+      const status = incoming.statusCode!;
+      upstreamStatus = status;
       // Responses are forwarded as bounded bytes and never decoded or persisted.
       const responseBody = await readBounded(incoming, responseLimit);
-      const status = incoming.statusCode!;
       const responseHeaders = forwardHeaders(incoming);
       const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
       if (status < 300 || status >= 400) {
-        const existingId = webhookId ? eventIdsByWebhookId.get(webhookId) : undefined;
-        const eventId = existingId ?? 'event-' + nextEvent++;
-        if (webhookId && existingId === undefined) eventIdsByWebhookId.set(webhookId, eventId);
-        // Insert completed events in admission order without waiting for gaps to fill.
-        const index = capturedSequences.findLastIndex((captured) => captured < sequence) + 1;
-        capturedSequences.splice(index, 0, sequence);
-        cassette.events.splice(index, 0, { eventId, method: 'POST', path, headers: sanitized.headers, rawBodyUtf8 });
-        capturedBytes += bytes;
-        cassette.redact.headers = [...new Set([...cassette.redact.headers, ...sanitized.redacted])].sort();
+        capture({ outcome: 'response', status });
       }
       response.writeHead(status, responseHeaders).end(responseBody);
       options.onResponse?.({
@@ -223,7 +236,13 @@ export function createRecorder(options: RecorderOptions) {
       });
     } catch {
       if (response.headersSent) return;
-      if (controller.signal.reason === 'timeout') rejectRequest(response, 504, 'Upstream timed out');
+      const timedOut = controller.signal.reason === 'timeout';
+      if (connected && timedOut) {
+        capture({ outcome: 'timeout', status: null });
+      } else if (connected && !controller.signal.aborted && upstreamStatus === undefined) {
+        capture({ outcome: 'upstream_error', status: null });
+      }
+      if (timedOut) rejectRequest(response, 504, 'Upstream timed out');
       else rejectRequest(response, 502, 'Upstream request failed or response exceeded configured size limit');
     } finally {
       clearTimeout(timer);

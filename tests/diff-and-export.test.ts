@@ -289,6 +289,55 @@ test('runnable repros verify state created by delivery without a value baseline'
   }
 });
 
+test('both exporters verify a fixed HTTP status by default and can reproduce an incident', async (t) => {
+  const incidentPlan: ReplayPlan = {
+    mode: 'sequential', cassette: plan.cassette, deliveries: [{ eventIndex: 0, sequence: 0 }],
+  };
+  const incident: ReplayResult = {
+    attempts: [{ ...replay.attempts[0], status: 500, failureReason: 'HTTP 500' }], invariants: [],
+  };
+  const defaultBundle = exportRepro(incidentPlan, incident);
+  const recordedBundle = exportRepro(incidentPlan, incident, [], 5_000, 'reproduce-incident');
+  for (const [format, command, args, extension] of [
+    ['nodeTest', process.execPath, ['--test'], '.test.mjs'],
+    ['curl', shell, [], '.sh'],
+  ] as const) {
+    await t.test(format, { skip: !command && 'POSIX shell unavailable' }, async (t) => {
+      let status = 500;
+      const server = createServer((req, res) => {
+        req.resume();
+        req.once('end', () => res.writeHead(status).end());
+      }).listen(0, '127.0.0.1');
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      await once(server, 'listening');
+      const address = server.address();
+      assert(address && typeof address === 'object');
+      const env: NodeJS.ProcessEnv = { ...process.env, FAULTREPLAY_TARGET: 'http://127.0.0.1:' + address.port };
+      delete env.NODE_TEST_CONTEXT;
+      const directory = await mkdtemp(join(tmpdir(), 'faultreplay-status-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const verify = join(directory, 'verify' + extension);
+      const reproduce = join(directory, 'reproduce' + extension);
+      await writeFile(verify, defaultBundle[format]);
+      await writeFile(reproduce, recordedBundle[format]);
+      const run = (file: string) => runFile(command!, [...args, file], { env, timeout: 10_000 });
+      await assert.rejects(run(verify), (error: { code: number; stdout: string; stderr: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout + error.stderr, /Expected HTTP 2xx for delivery 0, received 500/);
+        return true;
+      });
+      await run(reproduce);
+      status = 204;
+      await run(verify);
+      await assert.rejects(run(reproduce), (error: { code: number; stdout: string; stderr: string }) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout + error.stderr, /HTTP status differed for delivery 0/);
+        return true;
+      });
+    });
+  }
+});
+
 test('state probes and standalone Node repro cancel oversized responses before EOF', { timeout: 10_000 }, async (t) => {
   const closed: Promise<void>[] = [];
   const server = createServer((request, response) => {

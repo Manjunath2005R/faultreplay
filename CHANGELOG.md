@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0 (2026-12-06)
+
+- The recorder keeps deliveries that time out or encounter an upstream error before a response, preserving admission order and recording the upstream outcome. Existing v1 cassettes remain readable.
+- Node and POSIX shell repros now require HTTP `2xx` by default and continue to check business invariants. Use `export --mode reproduce-incident` to assert the exact statuses in the replay report.
+- Set the minimum Node.js version to `24.2.0` for `import.meta.main` in the CLI and sandbox entry points.
+
 ## v1.3.0 (2026-12-06)
 
 - **Core correctness (PR #21).** Skip pre-delivery baselines for create-on-delivery `value` invariants across the CLI and both runnable exports (Node and POSIX shell). Preserve request admission order during concurrent proxy recording. All 100 tests passed with zero skips.
