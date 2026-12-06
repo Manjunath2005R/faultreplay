@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.0 (2026-12-06)
+
+- **Core correctness (PR #21).** Skip pre-delivery baselines for create-on-delivery `value` invariants across the CLI and both runnable exports (Node and POSIX shell). Preserve request admission order during concurrent proxy recording. All 100 tests passed with zero skips.
+- **CI, release, and documentation (PR #22).** Add the zero-skip `verify-windows` CI job and the `release-artifact-verify` job, which verifies the downloaded archive checksum and runs the extracted CLI's version and help commands. Extend the live sandbox smoke check to assert the buggy and fixed business verdicts from `POST /api/compare`. Clarify automated test coverage and wire-protocol compatibility in the README matrix.
+
 ## v1.2.2 (2026-12-05)
 
 - Set `private: true` and remove the unused `main: index.js` package entry.

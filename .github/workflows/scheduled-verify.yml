@@ -92,4 +92,65 @@ jobs:
           await rejected.body?.cancel();
           assert.equal(rejected.status, 400, 'POST /api/run must reject an arbitrary targetUrl');
           console.log('POST /api/run rejected an arbitrary targetUrl with HTTP 400');
+
+          const comparison = await request('/api/compare', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scenario: 'duplicate-delivery', deliveryMode: 'concurrent' }),
+          });
+          assert.equal(comparison.status, 200, 'POST /api/compare status');
+          const { buggy, fixed } = await comparison.json();
+          assert.deepEqual(buggy.statusCounts, { 204: 3 }, 'Buggy delivery statuses');
+          assert.deepEqual(fixed.statusCounts, { 204: 3 }, 'Fixed delivery statuses');
+          assert.equal(buggy.invariants[0].verdict, 'fail', 'Buggy receiver invariant');
+          assert.equal(fixed.invariants[0].verdict, 'pass', 'Fixed receiver invariant');
+          console.log('POST /api/compare returned three HTTP 204s per receiver, with buggy fail and fixed pass');
           NODE
+
+  release-artifact-verify:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Verify checksummed release archive and CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work_dir=$(mktemp -d)
+          trap 'rm -rf -- "$work_dir"' EXIT
+          cd "$work_dir"
+          gh release download --repo "$RELEASE_REPOSITORY" \
+            --pattern 'faultreplay-*.tar.gz' --pattern 'SHA256SUMS.txt' -- "$RELEASE_TAG"
+          unset GH_TOKEN
+
+          shopt -s nullglob
+          archives=(faultreplay-*.tar.gz)
+          if (( ${#archives[@]} != 1 )); then
+            echo 'Expected exactly one FaultReplay release archive.' >&2
+            exit 1
+          fi
+          archive="${archives[0]}"
+          LC_ALL=C sha256sum -c --strict SHA256SUMS.txt | tee checksum-results.txt
+          if ! grep -Fxq -- "$archive: OK" checksum-results.txt &&
+             ! grep -Fxq -- "./$archive: OK" checksum-results.txt; then
+            echo 'The checksum manifest did not verify the downloaded archive.' >&2
+            exit 1
+          fi
+
+          mkdir extracted
+          tar -xzf "$archive" --strip-components=1 -C extracted
+          cd extracted
+          expected_version="${RELEASE_TAG#v}"
+          actual_version=$(node src/cli/index.ts --version)
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            printf 'Expected CLI version %s, got %s\n' "$expected_version" "$actual_version" >&2
+            exit 1
+          fi
+          node src/cli/index.ts --help

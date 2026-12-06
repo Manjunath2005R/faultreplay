@@ -42,7 +42,7 @@ npm run faultreplay -- --help
 **Distribution & Platform Notes**
 
 - **Distribution.** FaultReplay ships as a zero-build Node 24+ source repository and a checksummed GitHub release archive. Run it with `node src/cli/index.ts` from the repository root. npm registry publishing is disabled.
-- **Cross-Platform Test Count.** All 95 tests pass with zero skips on Ubuntu/POSIX CI. On Windows, even with `sh` and `curl` on `PATH`, the three POSIX shell export tests skip (92 passed, 3 skipped) unless you set `FAULTREPLAY_TEST_SHELL` to Git Bash's `sh.exe` or to `sh` if it's on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell.
+- **Cross-Platform Test Count.** All 100 tests pass with zero skips on Ubuntu and on Windows CI with Git Bash. On Windows, even with `sh` and `curl` on `PATH`, the four POSIX shell export tests skip (96 passed, 4 skipped) unless you set `FAULTREPLAY_TEST_SHELL` to Git Bash's `sh.exe` or to `sh` if it's on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell.
 
 ### Local sandbox
 
@@ -125,6 +125,8 @@ Both runnable artifacts fail explicitly if a recorded invariant cannot be reprod
 - The SSRF guard fails closed. Only bundled scenario and target IDs can resolve to server-owned loopback receivers and probes. Arbitrary URLs, hooks, and environment overrides are rejected. Redirects are blocked and Node environment-proxy mode prevents startup.
 
 ## Webhook Signing & Receiver Compatibility Matrix
+
+The automated suite exercises the bundled Node payment and webhook harnesses and raw-byte HMAC fixtures, and support for external providers and receiver stacks such as Stripe, GitHub, Go, Django, and Express is based on wire-protocol compatibility.
 
 | Area | Compatibility and verification |
 | --- | --- |

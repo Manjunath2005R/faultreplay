@@ -24,3 +24,34 @@ jobs:
       - run: npm run lint:boundaries
       - run: npm test
       - run: npm run faultreplay -- --help
+
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      FAULTREPLAY_TEST_SHELL: 'C:\Program Files\Git\bin\sh.exe'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint:boundaries
+      - name: Verify Windows test suite with zero skips
+        shell: pwsh
+        env:
+          NODE_OPTIONS: --test-reporter=tap
+        run: |
+          if (-not (Test-Path -LiteralPath $env:FAULTREPLAY_TEST_SHELL -PathType Leaf)) {
+            throw "Git Bash sh.exe was not found at $env:FAULTREPLAY_TEST_SHELL"
+          }
+          Get-Command curl.exe -CommandType Application -ErrorAction Stop | Out-Null
+          npm test | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $skipSummary = @($testOutput -match '^# skipped \d+$')
+          if ($skipSummary.Count -ne 1 -or $skipSummary[0] -ne '# skipped 0') {
+            throw 'Expected the Node test runner to report zero skipped tests.'
+          }
