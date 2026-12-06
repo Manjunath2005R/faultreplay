@@ -25,11 +25,11 @@ flowchart LR
     Probe --> Output["Contract Diff + 3 Standalone Repro Exports (Node Test, cURL, Agent Fix Brief)"]
 ```
 
-The [AST boundary linter](scripts/lint-boundaries.ts) keeps `src/core/` independent of the CLI and sandbox adapters and rejects AI SDK imports. FaultReplay uses Node.js 24+ with zero runtime dependencies and zero runtime LLM calls.
+The [AST boundary linter](scripts/lint-boundaries.ts) keeps `src/core/` independent of the CLI and sandbox adapters and rejects AI SDK imports. FaultReplay has zero runtime dependencies and zero runtime LLM calls.
 
 ## Quickstart
 
-Run from the repository root with Node.js 24+.
+Run from the repository root with Node.js `>=24.2.0`.
 
 ```sh
 npm ci
@@ -41,8 +41,8 @@ npm run faultreplay -- --help
 
 **Distribution & Platform Notes**
 
-- **Distribution.** FaultReplay ships as a zero-build Node 24+ source repository and a checksummed GitHub release archive. Run it with `node src/cli/index.ts` from the repository root. npm registry publishing is disabled.
-- **Cross-Platform Test Count.** All 100 tests pass with zero skips on Ubuntu and on Windows CI with Git Bash. On Windows, even with `sh` and `curl` on `PATH`, the four POSIX shell export tests skip (96 passed, 4 skipped) unless you set `FAULTREPLAY_TEST_SHELL` to Git Bash's `sh.exe` or to `sh` if it's on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell.
+- **Distribution.** FaultReplay ships as a zero-build source repository and a checksummed GitHub release archive. Run it with `node src/cli/index.ts` from the repository root. npm registry publishing is disabled.
+- **Cross-Platform Test Count.** On Windows with Git Bash, all 107 tests pass with zero skips. Windows runs 101 tests and skips six POSIX shell export tests when `FAULTREPLAY_TEST_SHELL` is unset, even with `sh` and `curl` on `PATH`. With `curl` on `PATH`, run `$env:FAULTREPLAY_TEST_SHELL = "C:\Program Files\Git\bin\sh.exe"; npm test` in PowerShell. You can also set `FAULTREPLAY_TEST_SHELL` to `sh` if it's on `PATH`.
 
 ### Local sandbox
 
@@ -90,7 +90,9 @@ curl --fail --silent --show-error -H 'Content-Type: application/json' \
   --data-binary '{"amountPaise":500000}' http://127.0.0.1:4101/payments
 ```
 
-Press Ctrl+C in the recorder terminal to save the cassette. Keep the receiver running and execute the following from the third terminal. The replay checks that this single delivery increases the wallet by `500000` paise. The diff checks that the live state still has the baseline JSON shape. `MSYS2_ARG_CONV_EXCL` preserves the HTTP path and JSON Pointer when running from Git Bash on Windows.
+Press Ctrl+C in the recorder terminal to save the cassette. The recorder saves admitted deliveries in admission order, including connected upstream attempts that time out (`504`) or fail before a response (`502`). New captures include `upstream.outcome` (`response`, `timeout`, or `upstream_error`) and `upstream.status` (the completed response status or `null`). Older v1 cassettes still load and replay.
+
+Keep the receiver running and execute the following from the third terminal. The replay checks that this single delivery increases the wallet by `500000` paise. The diff checks that the live state still has the baseline JSON shape. `MSYS2_ARG_CONV_EXCL` preserves the HTTP path and JSON Pointer when running from Git Bash on Windows.
 
 ```sh
 MSYS2_ARG_CONV_EXCL='*' npm run faultreplay -- replay --cassette tmp/faultreplay/cassette.json --target http://127.0.0.1:4100 \
@@ -115,7 +117,9 @@ The signed payment example sends three concurrent copies of one `payment.capture
 | `repro.sh` | POSIX shell script that uses Node and cURL to replay the sanitized bytes and check the results. |
 | `repro.md` | Markdown Agent Fix Brief with the attempt evidence, expected and observed state, and rerun instructions. |
 
-Both runnable artifacts fail explicitly if a recorded invariant cannot be reproduced with portable assertions. Exports redact configured sensitive fields, omit live signatures and response bodies, and load signing keys from the environment at runtime. The brief flags payload changes introduced by redaction.
+By default, `export --mode verify-fix` requires HTTP `2xx` for every delivery, so a repro from a `500` incident can pass once the receiver returns `204` and satisfies its business invariants. Use `export --mode reproduce-incident` to match the exact delivery statuses in the replay report, including `500`. Both modes check the same business invariants and fail explicitly if a recorded invariant cannot be reproduced with portable assertions.
+
+Exports redact configured sensitive fields, omit live signatures and response bodies, and load signing keys from the environment at runtime. The brief flags payload changes introduced by redaction.
 
 ## Security and SSRF guard
 

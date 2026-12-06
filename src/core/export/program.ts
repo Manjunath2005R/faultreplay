@@ -180,8 +180,16 @@ async function reproduce() {
   await Promise.all(active);
   if (data.incompleteInvariant) throw new Error(data.incompleteInvariant);
   const after = await Promise.all(data.assertions.map((check) => readState(base, check, check.index)));
-  for (const [sequence, status] of expected) {
-    assert(observed[sequence] === status, 'HTTP status differed for delivery ' + sequence);
+  if (data.mode === 'reproduce-incident') {
+    for (const [sequence, status] of expected) {
+      assert(observed[sequence] === status, 'HTTP status differed for delivery ' + sequence);
+    }
+  } else {
+    for (const { sequence } of data.scenario.deliveries) {
+      const status = observed[sequence];
+      assert(status >= 200 && status < 300,
+        'Expected HTTP 2xx for delivery ' + sequence + ', received ' + (status ?? 'no response'));
+    }
   }
   for (const [index, check] of data.assertions.entries()) {
     const baselineError = before[index]?.error;

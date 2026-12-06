@@ -13,6 +13,8 @@ export interface ReproBundle {
   agentFixBriefMarkdown: string;
 }
 
+export type ReproMode = 'verify-fix' | 'reproduce-incident';
+
 const SECRET = 'FAULTREPLAY_WEBHOOK_SECRET';
 const TIMER_MAX = 0x7fff_ffff;
 
@@ -98,6 +100,7 @@ export function exportRepro(
   replay: ReplayResult,
   checks: readonly InvariantCheck[] = [],
   timeoutMs = 5_000,
+  mode: ReproMode = 'verify-fix',
 ): ReproBundle {
   const concurrency = plan.mode === 'sequential' ? 1 : plan.concurrency;
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('Invalid repro concurrency');
@@ -201,7 +204,7 @@ export function exportRepro(
     changedPayloads,
   };
   const metadata = { scenario, attempts, invariants };
-  const program = { ...metadata, cassette, signer, assertions, timeoutMs, incompleteInvariant };
+  const program = { ...metadata, cassette, signer, assertions, timeoutMs, incompleteInvariant, mode };
   const nodeTest = renderReproProgram(program, false);
   // A quoted delimiter disables shell expansion. The input JSON is encoded on
   // one source line, so payload text cannot create a closing delimiter.
@@ -210,6 +213,8 @@ export function exportRepro(
   const lines = [
     '# Agent Fix Brief', '', '## Rerun', '',
     'Set `FAULTREPLAY_TARGET` to the test receiver origin.',
+    mode === 'verify-fix' ? 'The repro requires HTTP `2xx` for every delivery.' :
+      'The repro checks the exact delivery statuses in the replay report.',
     ...(signer ? ['Repro environment requires runtime signing keys in ' +
       signer.secretRefs.map((ref) => '`' + ref + '`').join(', ') + '.'] : []),
     'Save the Node export as `repro.test.mjs` and run `node --test repro.test.mjs`. ' +

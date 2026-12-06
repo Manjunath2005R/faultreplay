@@ -80,7 +80,10 @@ function validateCassette(value: unknown, sanitize: boolean): Cassette {
   if (!Array.isArray(root.events)) invalid('events');
   const events = Array.from(root.events, (value, index): Cassette['events'][number] => {
     const field = 'events[' + index + ']';
-    const event = object(value, ['eventId', 'method', 'path', 'headers', 'rawBodyUtf8'], field);
+    const keys = ['eventId', 'method', 'path', 'headers', 'rawBodyUtf8'];
+    const event = object(value, null, field);
+    const hasUpstream = Object.hasOwn(event, 'upstream');
+    object(event, hasUpstream ? [...keys, 'upstream'] : keys, field);
     const { eventId, method, path, rawBodyUtf8 } = event;
     if (typeof eventId !== 'string' || !eventId.trim() || /[\s\u0000-\u001f\u007f]/.test(eventId)) invalid(field + '.eventId');
     if (method !== 'POST') invalid(field + '.method (expected POST)');
@@ -117,7 +120,16 @@ function validateCassette(value: unknown, sanitize: boolean): Cassette {
       }
       sensitive.add(name);
     }
-    return { eventId, method, path, headers: result.headers, rawBodyUtf8 };
+    const delivery: Cassette['events'][number] = { eventId, method, path, headers: result.headers, rawBodyUtf8 };
+    if (!hasUpstream) return delivery;
+    const { outcome, status } = object(event.upstream, ['outcome', 'status'], field + '.upstream');
+    if (outcome === 'response' && typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 999) {
+      return { ...delivery, upstream: { outcome, status } };
+    }
+    if ((outcome === 'timeout' || outcome === 'upstream_error') && status === null) {
+      return { ...delivery, upstream: { outcome, status } };
+    }
+    return invalid(field + '.upstream outcome or status');
   });
   return { version: 1, redact: { headers: [...sensitive].sort(), jsonPointers }, events };
 }
