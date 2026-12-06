@@ -180,11 +180,13 @@ export function createRecorder(options: RecorderOptions) {
   ): Promise<void> {
     const startTimeMs = performance.now() - startedAt;
     const controller = new AbortController();
-    const abort = () => controller.abort();
+    const abort = () => controller.abort('client_aborted');
     const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
     response.once('close', abort);
     let connected = false;
-    let upstreamStatus: number | undefined;
+    let upstreamStatus: number | null = null;
+    let incoming: IncomingMessage;
+    let responseBody: Buffer;
 
     function capture(upstream: NonNullable<Cassette['events'][number]['upstream']>) {
       const existingId = webhookId ? eventIdsByWebhookId.get(webhookId) : undefined;
@@ -204,7 +206,7 @@ export function createRecorder(options: RecorderOptions) {
         if (originalHeaders[i].toLowerCase() !== 'expect') headers.push(originalHeaders[i], originalHeaders[i + 1]);
       }
       if (!Object.hasOwn(recordedHeaders(headers), 'content-length')) headers.push('Content-Length', String(body.length));
-      const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+      incoming = await new Promise<IncomingMessage>((resolve, reject) => {
         const outbound = request(upstream, {
           method: 'POST', path: target, headers, agent: false, signal: controller.signal,
         }, resolve);
@@ -214,40 +216,39 @@ export function createRecorder(options: RecorderOptions) {
         });
         outbound.once('error', reject);
         outbound.once('upgrade', (message, socket) => {
-          upstreamStatus = message.statusCode;
+          upstreamStatus = message.statusCode ?? null;
           socket.destroy();
           reject(new Error('Upstream upgrades are unsupported'));
         });
         outbound.end(body);
       });
-      const status = incoming.statusCode!;
-      upstreamStatus = status;
+      upstreamStatus = incoming.statusCode ?? null;
       // Responses are forwarded as bounded bytes and never decoded or persisted.
-      const responseBody = await readBounded(incoming, responseLimit);
-      const responseHeaders = forwardHeaders(incoming);
-      const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
-      if (status < 300 || status >= 400) {
-        capture({ outcome: 'response', status });
-      }
-      response.writeHead(status, responseHeaders).end(responseBody);
-      options.onResponse?.({
-        path, status, headers: recordedResponse.headers, redactedHeaders: recordedResponse.redacted,
-        startTimeMs, endTimeMs: performance.now() - startedAt,
-      });
+      responseBody = await readBounded(incoming, responseLimit);
     } catch {
-      if (response.headersSent) return;
-      const timedOut = controller.signal.reason === 'timeout';
-      if (connected && timedOut) {
+      const reason = controller.signal.reason;
+      if (connected && reason === 'timeout') {
         capture({ outcome: 'timeout', status: null });
-      } else if (connected && !controller.signal.aborted && upstreamStatus === undefined) {
-        capture({ outcome: 'upstream_error', status: null });
+      } else if (connected) {
+        capture({ outcome: reason === 'client_aborted' ? reason : 'upstream_error', status: upstreamStatus });
       }
-      if (timedOut) rejectRequest(response, 504, 'Upstream timed out');
+      if (reason === 'timeout') rejectRequest(response, 504, 'Upstream timed out');
       else rejectRequest(response, 502, 'Upstream request failed or response exceeded configured size limit');
+      return;
     } finally {
       clearTimeout(timer);
       response.removeListener('close', abort);
     }
+
+    const status = incoming.statusCode!;
+    capture({ outcome: 'response', status });
+    const responseHeaders = forwardHeaders(incoming);
+    const recordedResponse = redactHeaders(recordedHeaders(responseHeaders), sensitiveHeaders);
+    response.writeHead(status, responseHeaders).end(responseBody);
+    options.onResponse?.({
+      path, status, headers: recordedResponse.headers, redactedHeaders: recordedResponse.redacted,
+      startTimeMs, endTimeMs: performance.now() - startedAt,
+    });
   }
 
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000, connectionsCheckingInterval: 1_000 },
@@ -255,7 +256,9 @@ export function createRecorder(options: RecorderOptions) {
       if (active.size >= concurrencyLimit) return rejectCapacity(response, 429, 'Recorder concurrent request limit reached');
       const sent = finished(response, { cleanup: true }).catch(() => {});
       const pending = handle(client, response)
-        .catch(() => rejectRequest(response, 500, 'Recorder request failed'))
+        .catch(() => {
+          if (!response.headersSent) rejectRequest(response, 500, 'Recorder request failed');
+        })
         .then(() => sent)
         .finally(() => active.delete(pending));
       active.add(pending);

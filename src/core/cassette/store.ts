@@ -123,10 +123,14 @@ function validateCassette(value: unknown, sanitize: boolean): Cassette {
     const delivery: Cassette['events'][number] = { eventId, method, path, headers: result.headers, rawBodyUtf8 };
     if (!hasUpstream) return delivery;
     const { outcome, status } = object(event.upstream, ['outcome', 'status'], field + '.upstream');
-    if (outcome === 'response' && typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 999) {
+    const isHttpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 999;
+    if (outcome === 'response' && isHttpStatus) {
       return { ...delivery, upstream: { outcome, status } };
     }
-    if ((outcome === 'timeout' || outcome === 'upstream_error') && status === null) {
+    if (outcome === 'timeout' && status === null) {
+      return { ...delivery, upstream: { outcome, status } };
+    }
+    if ((outcome === 'upstream_error' || outcome === 'client_aborted') && (status === null || isHttpStatus)) {
       return { ...delivery, upstream: { outcome, status } };
     }
     return invalid(field + '.upstream outcome or status');
